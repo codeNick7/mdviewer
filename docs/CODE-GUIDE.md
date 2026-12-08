@@ -61,7 +61,7 @@ Three ideas carry the whole design:
 | `src/ui/statusbar.rs` | Draws the status bar (or the `/` `:` prompt, or a message). |
 | `src/ui/help.rs` | The hotkeys popup (`h` / `?`). Its key lists are here. |
 | `src/theme.rs` | All colours: dark and light theme. |
-| `src/screenshots.rs` | Test-only: draws the README screenshots to `docs/screenshots/*.svg`. |
+| `src/screenshots.rs` | Test-only: draws the README screenshots to `docs/screenshots/*.png` (SVG → PNG with macOS `sips`). |
 | `src/util.rs` | Small helpers: file size text, `~` paths, current year. |
 | `assets/fonts/` | The bundled fonts and their licences (built into the program). |
 

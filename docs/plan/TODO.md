@@ -89,6 +89,15 @@ Each phase ends with validation: `cargo build`, `cargo clippy`, `cargo test`, th
 - [x] Fixed: hotkeys popup two-column mode cut off the right column (each column sized separately)
 - [x] Phases 4–11 committed as one commit (user's choice)
 
+## Fix: README screenshots not shown in mdviewer (2026-12-08, not committed)
+- [x] Cause (verified by test): screenshots were SVG; the `image` library can't read SVG → placeholder
+- [x] Screenshots now PNG at 2× (SVG drawn to a temp file, converted with macOS `sips`)
+- [x] Tests: SVG unreadable (documents the limit), README's 5 PNG screenshots found as pictures
+- [x] User checks README.md in mdviewer, then commit
+- [x] iTerm2 3.7 asks "Allow Terminal-Initiated Display?" for every picture sent (its security
+      check; can't be bypassed). Fix: send the file name (`name=`) so the dialog names the picture;
+      README tells users to tick "Remember my choice". User confirmed that stops the prompt.
+
 ## Still to test by the user
 - [ ] Images in iTerm2 (scrolling, cropping, no ghost images)
 - [ ] Light theme in a real iTerm2 window

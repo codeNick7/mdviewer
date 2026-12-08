@@ -219,7 +219,7 @@ impl ImageDrawer {
         if !image.is_cropped() {
             // Fully visible: send the original file; iTerm2 scales it.
             let bytes = fs::read(&image.path).ok()?;
-            return Some(iterm_image(&bytes, image.columns, image.visible_rows));
+            return Some(iterm_image(&bytes, &file_name(&image.path), image.columns, image.visible_rows));
         }
         let key = format!(
             "{}|{}|{}|{}|{}",
@@ -233,7 +233,7 @@ impl ImageDrawer {
             return Some(code.clone());
         }
         let png = self.crop(image)?;
-        let code = iterm_image(&png, image.columns, image.visible_rows);
+        let code = iterm_image(&png, &file_name(&image.path), image.columns, image.visible_rows);
         if self.cropped.len() > 64 {
             self.cropped.clear(); // keep memory use small
         }
@@ -280,12 +280,21 @@ fn write_background(out: &mut impl Write, color: Color) -> io::Result<()> {
     Ok(())
 }
 
+/// The file name shown by iTerm2 (e.g. in its "Allow Terminal-Initiated Display?" question).
+fn file_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().to_string(),
+        None => "image".to_string(),
+    }
+}
+
 /// iTerm2's inline image escape code. The picture is stretched to exactly
 /// `columns × rows` cells (we already computed the right proportions), and the
-/// cursor doesn't move, so nothing scrolls.
-pub fn iterm_image(bytes: &[u8], columns: u16, rows: u16) -> String {
+/// cursor doesn't move, so nothing scrolls. `name` must be base64 in the code.
+pub fn iterm_image(bytes: &[u8], name: &str, columns: u16, rows: u16) -> String {
     format!(
-        "\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=0;doNotMoveCursor=1:{}\x07",
+        "\x1b]1337;File=name={};inline=1;size={};width={};height={};preserveAspectRatio=0;doNotMoveCursor=1:{}\x07",
+        base64(name.as_bytes()),
         bytes.len(),
         columns,
         rows,
@@ -376,9 +385,22 @@ mod tests {
         assert_eq!((cropped.width(), cropped.height()), (320, 80));
 
         let code = drawer.escape_code(&part).unwrap();
-        assert!(code.starts_with("\x1b]1337;File=inline=1;"));
+        // name=bG9nby5wbmc= is "logo.png" in base64.
+        assert!(code.starts_with("\x1b]1337;File=name=bG9nby5wbmc=;inline=1;"), "{}", &code[..60]);
         assert!(code.contains(";width=40;height=4;"));
         assert!(code.ends_with('\x07'));
+    }
+
+    #[test]
+    fn svg_images_are_not_readable() {
+        // The `image` library has no SVG support, so SVGs show as a placeholder.
+        // (That's why the README screenshots are PNG files.)
+        let file = std::env::temp_dir().join(format!("mdviewer-test-{}.svg", std::process::id()));
+        fs::write(&file, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>").unwrap();
+        assert_eq!(pixel_size(&file), None);
+        fs::remove_file(&file).unwrap();
+        // The README screenshots are readable.
+        assert_eq!(pixel_size(Path::new("docs/screenshots/overview.png")), Some((2072, 1340)));
     }
 
     #[test]

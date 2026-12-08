@@ -18,25 +18,25 @@ A full-screen Markdown viewer for the terminal, made for **iTerm2 on macOS**.
 **A long document** — the table of contents is built from the headings and follows
 along as you read (`▌` marks the current section):
 
-![Overview: sidebar, alerts and inline styles](docs/screenshots/overview.svg)
+![Overview: sidebar, alerts and inline styles](docs/screenshots/overview.png)
 
 **Lists, code and tables** — code is syntax-highlighted, tables fit the window and
 wrap long cells:
 
-![Lists, highlighted code and a table](docs/screenshots/lists-code-tables.svg)
+![Lists, highlighted code and a table](docs/screenshots/lists-code-tables.png)
 
 **Search** — every match is highlighted, `n` / `N` step through them, the status
 bar counts them:
 
-![Search with highlighted matches](docs/screenshots/search.svg)
+![Search with highlighted matches](docs/screenshots/search.png)
 
 **Hotkeys** — press `h` or `?` (two columns when the window is short):
 
-![Hotkeys popup](docs/screenshots/hotkeys.svg)
+![Hotkeys popup](docs/screenshots/hotkeys.png)
 
 **Light theme** — `:theme light`, with the sidebar moved right with `T`:
 
-![Light theme](docs/screenshots/light-theme.svg)
+![Light theme](docs/screenshots/light-theme.png)
 
 <sub>These screenshots are drawn by the app's own renderer
 (`cargo test write_screenshots -- --ignored`), so they always match the code. In
@@ -56,6 +56,12 @@ mdviewer --install            # once: installs the fonts and iTerm2 profiles
 writes `~/Library/Application Support/iTerm2/DynamicProfiles/mdviewer.json` with three
 profiles (`mdviewer-jetbrains`, `mdviewer-plex`, `mdviewer-monaco`). They inherit
 everything from your current profile and only change the font.
+
+**Pictures and iTerm2's confirmation:** the first time a document shows a picture,
+iTerm2 asks *"Allow Terminal-Initiated Display?"*. This is iTerm2's own security
+check for any program that displays files. Tick **Remember my choice** and click
+**Yes**, and it won't ask again. You can change this later in iTerm2 → Settings →
+Advanced → *Suppress confirmation of terminal-initiated downloads*.
 
 ## Use
 

@@ -6,11 +6,15 @@
 //!
 //!     cargo test write_screenshots -- --ignored
 //!
-//! Output: docs/screenshots/*.svg. Pictures inside documents and your chosen
-//! iTerm2 font are drawn by iTerm2 itself, so they don't appear here.
+//! Output: docs/screenshots/*.png. We draw an SVG first (easy to write), then
+//! turn it into a PNG at double size with macOS's built-in `sips` tool. PNG
+//! because mdviewer itself (and most viewers) can't show SVG files.
+//! Pictures inside documents and your chosen iTerm2 font are drawn by iTerm2
+//! itself, so they don't appear here.
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -28,6 +32,8 @@ const CELL_HEIGHT: f64 = 18.0;
 const FONT_SIZE: f64 = 14.0;
 const PADDING: f64 = 14.0;
 const TITLE_BAR: f64 = 30.0;
+/// The PNG is drawn at double size so text stays sharp on high-resolution screens.
+const PIXEL_SCALE: f64 = 2.0;
 /// Colours used where the dark theme leaves the terminal's own colours.
 const TERMINAL_BACKGROUND: &str = "#1e2127";
 const TERMINAL_TEXT: &str = "#d7dae0";
@@ -115,9 +121,22 @@ fn jump_headings(terminal: &mut Terminal<TestBackend>, app: &mut App, count: usi
     draw(terminal, app);
 }
 
+/// Write the screen as docs/screenshots/<name>.png (via a temporary SVG).
 fn save(terminal: &Terminal<TestBackend>, folder: &Path, name: &str, title: &str) {
     let svg = buffer_to_svg(terminal.backend().buffer(), title);
-    fs::write(folder.join(format!("{name}.svg")), svg).unwrap();
+    let svg_file = std::env::temp_dir().join(format!("mdviewer-screenshot-{name}.svg"));
+    fs::write(&svg_file, svg).unwrap();
+
+    let png_file = folder.join(format!("{name}.png"));
+    let status = Command::new("sips")
+        .args(["-s", "format", "png"])
+        .arg(&svg_file)
+        .arg("--out")
+        .arg(&png_file)
+        .output()
+        .expect("sips (comes with macOS) is needed to make the PNG screenshots");
+    assert!(status.status.success(), "sips failed for {name}");
+    fs::remove_file(&svg_file).unwrap();
 }
 
 // ===========================================================================
@@ -133,8 +152,10 @@ fn buffer_to_svg(buffer: &Buffer, title: &str) -> String {
 
     let mut svg = String::new();
     svg.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" \
-         viewBox=\"0 0 {width:.1} {height:.1}\">\n"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" \
+         viewBox=\"0 0 {width:.1} {height:.1}\">\n",
+        width * PIXEL_SCALE,
+        height * PIXEL_SCALE
     ));
     svg.push_str(&format!(
         "<style>text {{ font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace; \

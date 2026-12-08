@@ -239,3 +239,11 @@ fn sidebar_side_and_theme_are_remembered_in_config() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.config.theme, crate::theme::ThemeName::Light);
 }
+
+#[test]
+fn readme_screenshots_are_found_as_pictures() {
+    let mut app = App::open(Path::new("README.md"), Config::default()).unwrap();
+    app.images_enabled = true; // as in iTerm2
+    app.find_image_files();
+    assert_eq!(app.image_files.len(), 5, "found: {:?}", app.image_files.keys());
+}
