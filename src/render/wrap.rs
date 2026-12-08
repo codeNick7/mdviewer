@@ -1,7 +1,15 @@
-//! Word wrapping of styled inline runs.
+//! wrap.rs — word wrapping of styled text.
 //!
-//! Text is split into words (which may span several styled runs, e.g. `**bold**,`)
-//! and spaces. Lines only break at spaces; a word wider than the line is hard-split.
+//! Input: the inlines of a paragraph (text runs with bold/italic/code/link).
+//! Output: RLines that each fit in `width` columns.
+//!
+//! Two steps:
+//!   1. tokenize(): cut the runs into Words, Spaces and Breaks.
+//!      A word can be made of several styled pieces, e.g. `**bold**,` is the
+//!      piece "bold" (bold) + the piece "," (normal) — one word, so the comma
+//!      never ends up alone on the next line.
+//!   2. wrap(): place words on lines; start a new line when the next word won't fit.
+//!      A word wider than a whole line is split character by character.
 
 use ratatui::style::{Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -10,218 +18,271 @@ use super::line::RLine;
 use crate::doc::{Inline, InlineStyle};
 use crate::theme::Theme;
 
-struct Seg {
+/// Part of a word with one style.
+struct Piece {
     text: String,
     style: Style,
     link: Option<String>,
 }
 
-enum Tok {
-    Word(Vec<Seg>),
-    Space(Style, Option<String>),
+enum Token {
+    Word(Vec<Piece>),
+    /// A space between words. It keeps its style so underlined links stay
+    /// underlined across the space ("[two words](url)").
+    Space {
+        style: Style,
+        link: Option<String>,
+    },
+    /// Forced line break (`<br>` or two trailing spaces).
     Break,
 }
 
-pub fn inline_style(base: Style, st: InlineStyle, is_link: bool, th: &Theme) -> Style {
-    let mut s = if st.code {
-        base.patch(th.code_inline)
-    } else {
-        base
-    };
+/// The final screen style for a run of text.
+pub fn inline_style(base: Style, inline: InlineStyle, is_link: bool, theme: &Theme) -> Style {
+    let mut style = base;
+    if inline.code {
+        style = style.patch(theme.code_inline); // `patch` = lay these settings on top
+    }
     if is_link {
-        s = s.patch(th.link);
+        style = style.patch(theme.link);
     }
-    if st.bold {
-        s = s.add_modifier(Modifier::BOLD);
+    if inline.bold {
+        style = style.add_modifier(Modifier::BOLD);
     }
-    if st.italic {
-        s = s.add_modifier(Modifier::ITALIC);
+    if inline.italic {
+        style = style.add_modifier(Modifier::ITALIC);
     }
-    if st.strike {
-        s = s.add_modifier(Modifier::CROSSED_OUT);
+    if inline.strike {
+        style = style.add_modifier(Modifier::CROSSED_OUT);
     }
-    s
+    style
 }
 
-fn tokenize(runs: &[Inline], base: Style, th: &Theme) -> Vec<Tok> {
-    let mut toks = Vec::new();
-    let mut word: Vec<Seg> = Vec::new();
+// ---------------------------------------------------------------------------
+// Step 1: tokenize
+// ---------------------------------------------------------------------------
 
-    fn flush(word: &mut Vec<Seg>, toks: &mut Vec<Tok>) {
-        if !word.is_empty() {
-            toks.push(Tok::Word(std::mem::take(word)));
+/// Collects tokens; the word being built lives in `word` until a space ends it.
+struct Tokenizer {
+    tokens: Vec<Token>,
+    word: Vec<Piece>,
+}
+
+impl Tokenizer {
+    /// The current word is complete: move it into the token list.
+    fn end_word(&mut self) {
+        if !self.word.is_empty() {
+            let word = std::mem::take(&mut self.word);
+            self.tokens.push(Token::Word(word));
         }
     }
+
+    fn add_space(&mut self, style: Style, link: Option<String>) {
+        self.end_word();
+        // Several spaces in a row count as one.
+        let last_is_space = matches!(self.tokens.last(), Some(Token::Space { .. }));
+        if !last_is_space {
+            self.tokens.push(Token::Space { style, link });
+        }
+    }
+
+    fn add_break(&mut self) {
+        self.end_word();
+        self.tokens.push(Token::Break);
+    }
+}
+
+fn tokenize(runs: &[Inline], base: Style, theme: &Theme) -> Vec<Token> {
+    let mut t = Tokenizer { tokens: Vec::new(), word: Vec::new() };
 
     for run in runs {
         match run {
-            Inline::LineBreak => {
-                flush(&mut word, &mut toks);
-                toks.push(Tok::Break);
-            }
+            Inline::LineBreak => t.add_break(),
+
             Inline::Image { alt, .. } => {
-                let label = if alt.is_empty() {
-                    "image"
-                } else {
-                    alt.as_str()
-                };
-                word.push(Seg {
-                    text: format!("[🖼 {label}]"),
-                    style: base.patch(th.image),
-                    link: None,
-                });
+                // Images inside a sentence show as a small label.
+                let label = if alt.is_empty() { "image" } else { alt.as_str() };
+                t.word.push(Piece { text: format!("[🖼 {label}]"), style: base.patch(theme.image), link: None });
             }
+
             Inline::Text { text, style, link } => {
-                let st = inline_style(base, *style, link.is_some(), th);
-                let mut started_seg = false;
+                let run_style = inline_style(base, *style, link.is_some(), theme);
+                // A new run starts a new piece (even mid-word: "**bold**,").
+                let mut piece_started = false;
                 for ch in text.chars() {
                     if ch.is_whitespace() {
-                        flush(&mut word, &mut toks);
-                        started_seg = false;
-                        if !matches!(toks.last(), Some(Tok::Space(..))) {
-                            toks.push(Tok::Space(st, link.clone()));
-                        }
-                    } else {
-                        if !started_seg {
-                            word.push(Seg {
-                                text: String::new(),
-                                style: st,
-                                link: link.clone(),
-                            });
-                            started_seg = true;
-                        }
-                        word.last_mut().unwrap().text.push(ch);
+                        t.add_space(run_style, link.clone());
+                        piece_started = false;
+                        continue;
                     }
+                    if !piece_started {
+                        t.word.push(Piece { text: String::new(), style: run_style, link: link.clone() });
+                        piece_started = true;
+                    }
+                    // `unwrap()` is safe: we pushed a piece just above if there was none.
+                    t.word.last_mut().unwrap().text.push(ch);
                 }
             }
         }
     }
-    flush(&mut word, &mut toks);
-    toks
+    t.end_word();
+    t.tokens
 }
 
-pub fn wrap(runs: &[Inline], width: usize, base: Style, th: &Theme) -> Vec<RLine> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut cur = RLine::new();
-    let mut pending: Option<(Style, Option<String>)> = None;
+// ---------------------------------------------------------------------------
+// Step 2: wrap
+// ---------------------------------------------------------------------------
 
-    for tok in tokenize(runs, base, th) {
-        match tok {
-            Tok::Space(st, link) => {
-                if !cur.is_empty() {
-                    pending = Some((st, link));
+/// A space we have seen but not placed yet: it is only written if another word
+/// follows on the same line (no trailing spaces at line ends).
+struct PendingSpace {
+    style: Style,
+    link: Option<String>,
+}
+
+/// Wrap styled text to `width` columns.
+pub fn wrap(runs: &[Inline], width: usize, base: Style, theme: &Theme) -> Vec<RLine> {
+    let width = width.max(1);
+    let mut lines: Vec<RLine> = Vec::new();
+    let mut current = RLine::new();
+    let mut pending_space: Option<PendingSpace> = None;
+
+    for token in tokenize(runs, base, theme) {
+        match token {
+            Token::Space { style, link } => {
+                // Spaces at the start of a line are dropped.
+                if !current.is_empty() {
+                    pending_space = Some(PendingSpace { style, link });
                 }
             }
-            Tok::Break => {
-                lines.push(std::mem::take(&mut cur));
-                pending = None;
+
+            Token::Break => {
+                lines.push(std::mem::take(&mut current));
+                pending_space = None;
             }
-            Tok::Word(segs) => {
-                let w: usize = segs.iter().map(|s| s.text.width()).sum();
-                let space = usize::from(pending.is_some());
-                if cur.width() + space + w <= width {
-                    if let Some((st, link)) = pending.take() {
-                        cur.push(" ", st, link.as_deref());
+
+            Token::Word(pieces) => {
+                let word_width = width_of_pieces(&pieces);
+                let space_width = if pending_space.is_some() { 1 } else { 0 };
+
+                if current.width() + space_width + word_width <= width {
+                    // Fits on the current line.
+                    if let Some(space) = pending_space.take() {
+                        current.push(" ", space.style, space.link.as_deref());
                     }
-                    for s in &segs {
-                        cur.push(&s.text, s.style, s.link.as_deref());
-                    }
-                } else if w <= width {
-                    lines.push(std::mem::take(&mut cur));
-                    for s in &segs {
-                        cur.push(&s.text, s.style, s.link.as_deref());
-                    }
+                    push_pieces(&mut current, &pieces);
+                } else if word_width <= width {
+                    // Doesn't fit here, but fits on a fresh line.
+                    lines.push(std::mem::take(&mut current));
+                    push_pieces(&mut current, &pieces);
                 } else {
-                    // Word longer than a whole line: hard split, char by char.
-                    if let Some((st, link)) = pending.take()
-                        && cur.width() + 1 < width
-                    {
-                        cur.push(" ", st, link.as_deref());
-                    }
-                    for s in &segs {
-                        let mut buf = [0u8; 4];
-                        for ch in s.text.chars() {
-                            let cw = ch.width().unwrap_or(0);
-                            if cur.width() + cw > width && !cur.is_empty() {
-                                lines.push(std::mem::take(&mut cur));
-                            }
-                            cur.push(ch.encode_utf8(&mut buf), s.style, s.link.as_deref());
+                    // Wider than a whole line: split it character by character.
+                    if let Some(space) = pending_space.take() {
+                        if current.width() + 1 < width {
+                            current.push(" ", space.style, space.link.as_deref());
                         }
                     }
+                    split_long_word(&mut lines, &mut current, &pieces, width);
                 }
-                pending = None;
+                pending_space = None;
             }
         }
     }
-    if !cur.is_empty() || lines.is_empty() {
-        lines.push(cur);
+
+    // Always return at least one line (an empty paragraph is one empty line).
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
     }
     lines
 }
 
-/// Split plain text into chunks no wider than `width` columns (for code, html, urls).
+fn width_of_pieces(pieces: &[Piece]) -> usize {
+    let mut total = 0;
+    for piece in pieces {
+        total += piece.text.width();
+    }
+    total
+}
+
+fn push_pieces(line: &mut RLine, pieces: &[Piece]) {
+    for piece in pieces {
+        // `as_deref()` turns Option<String> into Option<&str>.
+        line.push(&piece.text, piece.style, piece.link.as_deref());
+    }
+}
+
+fn split_long_word(lines: &mut Vec<RLine>, current: &mut RLine, pieces: &[Piece], width: usize) {
+    for piece in pieces {
+        for ch in piece.text.chars() {
+            let char_width = ch.width().unwrap_or(0);
+            if current.width() + char_width > width && !current.is_empty() {
+                lines.push(std::mem::take(current));
+            }
+            current.push(&ch.to_string(), piece.style, piece.link.as_deref());
+        }
+    }
+}
+
+/// Split plain text into chunks no wider than `width` columns
+/// (used for code blocks, HTML and URLs, where we don't look for spaces).
 pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut w = 0;
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0;
     for ch in text.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            w = 0;
+        let char_width = ch.width().unwrap_or(0);
+        if current_width + char_width > width && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            current_width = 0;
         }
-        cur.push(ch);
-        w += cw;
+        current.push(ch);
+        current_width += char_width;
     }
-    out.push(cur);
-    out
+    chunks.push(current);
+    chunks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn t(s: &str) -> Inline {
-        Inline::Text {
-            text: s.into(),
-            style: InlineStyle::default(),
-            link: None,
-        }
+    fn text(s: &str) -> Inline {
+        Inline::Text { text: s.into(), style: InlineStyle::default(), link: None }
     }
 
     fn plain(lines: &[RLine]) -> Vec<String> {
-        lines.iter().map(|l| l.plain()).collect()
+        let mut out = Vec::new();
+        for line in lines {
+            out.push(line.plain());
+        }
+        out
     }
 
     #[test]
     fn wraps_at_spaces() {
-        let th = Theme::dark();
-        let l = wrap(&[t("the quick brown fox jumps")], 10, Style::new(), &th);
-        assert_eq!(plain(&l), ["the quick", "brown fox", "jumps"]);
+        let theme = Theme::dark();
+        let lines = wrap(&[text("the quick brown fox jumps")], 10, Style::new(), &theme);
+        assert_eq!(plain(&lines), ["the quick", "brown fox", "jumps"]);
     }
 
     #[test]
     fn words_across_runs_stay_together() {
-        let th = Theme::dark();
+        let theme = Theme::dark();
         let bold = Inline::Text {
             text: "bold".into(),
-            style: InlineStyle {
-                bold: true,
-                ..Default::default()
-            },
+            style: InlineStyle { bold: true, italic: false, strike: false, code: false },
             link: None,
         };
-        let l = wrap(&[t("aaaa "), bold, t(", rest")], 9, Style::new(), &th);
-        assert_eq!(plain(&l), ["aaaa", "bold,", "rest"]);
+        let lines = wrap(&[text("aaaa "), bold, text(", rest")], 9, Style::new(), &theme);
+        assert_eq!(plain(&lines), ["aaaa", "bold,", "rest"]);
     }
 
     #[test]
     fn long_words_hard_split() {
-        let th = Theme::dark();
-        let l = wrap(&[t("abcdefghij")], 4, Style::new(), &th);
-        assert_eq!(plain(&l), ["abcd", "efgh", "ij"]);
+        let theme = Theme::dark();
+        let lines = wrap(&[text("abcdefghij")], 4, Style::new(), &theme);
+        assert_eq!(plain(&lines), ["abcd", "efgh", "ij"]);
     }
 
     #[test]

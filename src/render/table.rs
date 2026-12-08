@@ -1,4 +1,13 @@
-//! Table layout: fit columns to the width, wrap cells, draw with box characters.
+//! table.rs — draws a Markdown table with box characters.
+//!
+//!   ┌─────┬────────┐
+//!   │ Key │ Action │   ← header (bold)
+//!   ├─────┼────────┤
+//!   │ q   │ quit   │
+//!   └─────┴────────┘
+//!
+//! Steps: measure each column's natural width → shrink the widest columns until the
+//! table fits the screen → wrap each cell to its column → draw row by row.
 
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
@@ -8,123 +17,161 @@ use super::wrap::wrap;
 use crate::doc::{Align, Inline, Table, plain_text};
 use crate::theme::Theme;
 
-const MIN_COL: usize = 3;
+/// Columns never get narrower than this.
+const MIN_COLUMN_WIDTH: usize = 3;
 
-pub fn table(t: &Table, width: usize, base: Style, th: &Theme) -> Vec<RLine> {
-    let ncols = t
-        .header
-        .len()
-        .max(t.rows.iter().map(|r| r.len()).max().unwrap_or(0));
-    if ncols == 0 {
+pub fn table(table: &Table, width: usize, base: Style, theme: &Theme) -> Vec<RLine> {
+    let column_count = count_columns(table);
+    if column_count == 0 {
         return Vec::new();
     }
 
-    // "│ a │ b │" → 3 columns of overhead per cell + 1.
-    let overhead = 3 * ncols + 1;
-    if width < overhead + MIN_COL * ncols {
-        return fallback(t, width, base, th);
+    // Each column costs 3 extra characters ("│ " before, " " after) plus the final "│".
+    let border_columns = 3 * column_count + 1;
+    if width < border_columns + MIN_COLUMN_WIDTH * column_count {
+        return too_narrow_fallback(table, width, base, theme);
     }
-    let avail = width - overhead;
+    let space_for_text = width - border_columns;
+    let widths = column_widths(table, column_count, space_for_text);
 
-    let all_rows = std::iter::once(&t.header).chain(t.rows.iter());
-    let mut widths = vec![1usize; ncols];
+    let mut lines: Vec<RLine> = Vec::new();
+    lines.push(border_line(&widths, "┌", "┬", "┐", theme));
+    if !table.header.is_empty() {
+        let header_style = base.patch(theme.table_header);
+        lines.extend(row_lines(&table.header, &widths, &table.aligns, header_style, theme));
+        lines.push(border_line(&widths, "├", "┼", "┤", theme));
+    }
+    for row in &table.rows {
+        lines.extend(row_lines(row, &widths, &table.aligns, base, theme));
+    }
+    lines.push(border_line(&widths, "└", "┴", "┘", theme));
+    lines
+}
+
+/// The widest row decides how many columns there are.
+fn count_columns(table: &Table) -> usize {
+    let mut count = table.header.len();
+    for row in &table.rows {
+        count = count.max(row.len());
+    }
+    count
+}
+
+/// Natural width of each column (its widest cell), shrunk to fit `available`.
+fn column_widths(table: &Table, column_count: usize, available: usize) -> Vec<usize> {
+    let mut widths = vec![1; column_count];
+    widen_for_row(&mut widths, &table.header);
+    for row in &table.rows {
+        widen_for_row(&mut widths, row);
+    }
+
+    // Too wide? Take one column at a time from the widest column until it fits.
+    // (Cells in narrowed columns will wrap onto more lines.)
+    while widths.iter().sum::<usize>() > available {
+        let mut widest = 0;
+        for column in 0..widths.len() {
+            if widths[column] >= widths[widest] {
+                widest = column;
+            }
+        }
+        widths[widest] -= 1;
+    }
+    widths
+}
+
+/// Make each column at least as wide as this row's cell in that column.
+fn widen_for_row(widths: &mut [usize], row: &[Vec<Inline>]) {
+    for (column, cell) in row.iter().enumerate() {
+        let cell_width = plain_text(cell).trim().width();
+        widths[column] = widths[column].max(cell_width);
+    }
+}
+
+/// A horizontal border such as ┌───┬────┐.
+fn border_line(widths: &[usize], left: &str, middle: &str, right: &str, theme: &Theme) -> RLine {
+    let mut text = String::from(left);
+    for (column, column_width) in widths.iter().enumerate() {
+        text.push_str(&"─".repeat(column_width + 2));
+        let is_last = column + 1 == widths.len();
+        if is_last {
+            text.push_str(right);
+        } else {
+            text.push_str(middle);
+        }
+    }
+    RLine::styled(&text, theme.table_border)
+}
+
+/// One table row; it becomes several screen lines if a cell wraps.
+fn row_lines(row: &[Vec<Inline>], widths: &[usize], aligns: &[Align], style: Style, theme: &Theme) -> Vec<RLine> {
+    // Wrap every cell to its column width.
+    let mut wrapped_cells: Vec<Vec<RLine>> = Vec::new();
+    let mut row_height = 1;
+    for (column, column_width) in widths.iter().enumerate() {
+        let cell_lines = match row.get(column) {
+            Some(cell) => wrap(cell, *column_width, style, theme),
+            None => vec![RLine::new()], // row has fewer cells than the table
+        };
+        row_height = row_height.max(cell_lines.len());
+        wrapped_cells.push(cell_lines);
+    }
+
+    let mut lines: Vec<RLine> = Vec::new();
+    for line_index in 0..row_height {
+        let mut line = RLine::styled("│", theme.table_border);
+        for (column, column_width) in widths.iter().enumerate() {
+            let cell_line = match wrapped_cells[column].get(line_index) {
+                Some(l) => l.clone(),
+                None => RLine::new(), // this cell has fewer lines than the tallest one
+            };
+            let align = match aligns.get(column) {
+                Some(a) => *a,
+                None => Align::None,
+            };
+            line.push(" ", style, None);
+            push_aligned(&mut line, cell_line, *column_width, align, style);
+            line.push(" ", style, None);
+            line.push("│", theme.table_border, None);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Add `cell` to `line`, padded with spaces to `column_width` according to `align`.
+fn push_aligned(line: &mut RLine, cell: RLine, column_width: usize, align: Align, style: Style) {
+    let padding = column_width.saturating_sub(cell.width());
+    let (before, after) = match align {
+        Align::Right => (padding, 0),
+        Align::Center => (padding / 2, padding - padding / 2),
+        Align::Left | Align::None => (0, padding),
+    };
+    line.push(&" ".repeat(before), style, None);
+    line.append(cell);
+    line.push(&" ".repeat(after), style, None);
+}
+
+/// Screen too narrow for a grid: one wrapped line per row, cells separated by " | ".
+fn too_narrow_fallback(table: &Table, width: usize, base: Style, theme: &Theme) -> Vec<RLine> {
+    let separator = Inline::Text { text: " | ".into(), style: Default::default(), link: None };
+    let mut lines: Vec<RLine> = Vec::new();
+
+    let mut all_rows: Vec<&Vec<Vec<Inline>>> = vec![&table.header];
+    for row in &table.rows {
+        all_rows.push(row);
+    }
     for row in all_rows {
-        for (c, cell) in row.iter().enumerate() {
-            widths[c] = widths[c].max(plain_text(cell).trim().width());
+        if row.is_empty() {
+            continue;
         }
-    }
-    // Shrink the widest column until everything fits.
-    while widths.iter().sum::<usize>() > avail {
-        let (i, _) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
-        widths[i] -= 1;
-    }
-
-    let border = th.table_border;
-    let rule = |l: &str, m: &str, r: &str| {
-        let mut s = String::from(l);
-        for (i, w) in widths.iter().enumerate() {
-            s.push_str(&"─".repeat(w + 2));
-            s.push_str(if i + 1 == ncols { r } else { m });
+        let mut runs: Vec<Inline> = Vec::new();
+        for (column, cell) in row.iter().enumerate() {
+            if column > 0 {
+                runs.push(separator.clone());
+            }
+            runs.extend(cell.iter().cloned());
         }
-        RLine::styled(&s, border)
-    };
-
-    let mut out = vec![rule("┌", "┬", "┐")];
-    if !t.header.is_empty() {
-        out.extend(row_lines(
-            &t.header,
-            &widths,
-            &t.aligns,
-            base.patch(th.table_header),
-            th,
-        ));
-        out.push(rule("├", "┼", "┤"));
+        lines.extend(wrap(&runs, width, base, theme));
     }
-    for row in &t.rows {
-        out.extend(row_lines(row, &widths, &t.aligns, base, th));
-    }
-    out.push(rule("└", "┴", "┘"));
-    out
-}
-
-fn row_lines(
-    row: &[Vec<Inline>],
-    widths: &[usize],
-    aligns: &[Align],
-    style: Style,
-    th: &Theme,
-) -> Vec<RLine> {
-    let empty: Vec<Inline> = Vec::new();
-    let cells: Vec<Vec<RLine>> = widths
-        .iter()
-        .enumerate()
-        .map(|(c, &w)| wrap(row.get(c).unwrap_or(&empty), w, style, th))
-        .collect();
-    let height = cells.iter().map(|c| c.len()).max().unwrap_or(1).max(1);
-
-    let border = th.table_border;
-    (0..height)
-        .map(|r| {
-            let mut line = RLine::styled("│", border);
-            for (c, &w) in widths.iter().enumerate() {
-                line.push(" ", style, None);
-                let cell = cells[c].get(r).cloned().unwrap_or_default();
-                let pad = w.saturating_sub(cell.width());
-                let (before, after) = match aligns.get(c).copied().unwrap_or(Align::None) {
-                    Align::Right => (pad, 0),
-                    Align::Center => (pad / 2, pad - pad / 2),
-                    Align::Left | Align::None => (0, pad),
-                };
-                line.push(&" ".repeat(before), style, None);
-                line.append(cell);
-                line.push(&" ".repeat(after), style, None);
-                line.push(" ", style, None);
-                line.push("│", border, None);
-            }
-            line
-        })
-        .collect()
-}
-
-/// Too narrow for a grid: one wrapped line per row, cells separated by " │ ".
-fn fallback(t: &Table, width: usize, base: Style, th: &Theme) -> Vec<RLine> {
-    let sep = Inline::Text {
-        text: " | ".into(),
-        style: Default::default(),
-        link: None,
-    };
-    std::iter::once(&t.header)
-        .chain(t.rows.iter())
-        .filter(|r| !r.is_empty())
-        .flat_map(|row| {
-            let mut runs = Vec::new();
-            for (i, cell) in row.iter().enumerate() {
-                if i > 0 {
-                    runs.push(sep.clone());
-                }
-                runs.extend(cell.iter().cloned());
-            }
-            wrap(&runs, width, base, th)
-        })
-        .collect()
+    lines
 }

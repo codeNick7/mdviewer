@@ -1,206 +1,205 @@
-//! Our Markdown renderer: Document + width → flat list of styled screen lines.
+//! render/ — our Markdown renderer.
 //!
-//! Rendering happens once per (document, width). Scrolling, paging, ToC jumps and
-//! (later) search and link clicks are then just index math on `Rendered::lines`.
+//!   Document (from doc.rs) + screen width ──layout()──▶ Rendered { lines, headings }
+//!
+//! We lay out the whole document once per width. After that, scrolling, paging,
+//! ToC jumps, search and link clicks are just "which line number?" questions on
+//! `Rendered::lines`. We lay out again only when the width changes (resize,
+//! sidebar shown/hidden).
+//!
+//! Files in this folder:
+//!   mod.rs   — this file: one function per kind of block
+//!   line.rs  — RLine, a single styled screen line
+//!   wrap.rs  — word wrapping of paragraph text
+//!   table.rs — tables
 
 mod line;
 mod table;
 mod wrap;
 
+// Let other files write `render::RLine` instead of `render::line::RLine`.
 pub use line::RLine;
 
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
 
-use crate::doc::{Block, Document, ListItem, QuoteKind, plain_text};
+use crate::doc::{Block, Document, Inline, ListItem, QuoteKind, plain_text};
 use crate::theme::Theme;
 use wrap::{hard_wrap, wrap};
 
-/// Narrowest width we lay out for; narrower terminals just clip.
+/// Narrowest width we lay out for; narrower terminals just cut off the right side.
 const MIN_WIDTH: usize = 20;
 
+/// Bullet characters for nesting levels 1, 2, 3 (then they repeat).
+const BULLETS: [&str; 3] = ["•", "◦", "▪"];
+
+/// Where a heading ended up (used by the ToC sidebar and link jumps).
 #[derive(Debug, Clone)]
 pub struct HeadingPos {
-    #[allow(dead_code)] // used by the ToC sidebar (Phase 3)
     pub level: u8,
-    #[allow(dead_code)]
     pub title: String,
-    #[allow(dead_code)]
     pub anchor: String,
+    /// Index into `Rendered::lines`.
     pub line: usize,
 }
 
+/// The result of laying out a document (or part of one).
 #[derive(Debug, Default)]
 pub struct Rendered {
     pub lines: Vec<RLine>,
     pub headings: Vec<HeadingPos>,
-    /// Non-heading anchors (footnotes) → line index.
+    /// Other link targets (footnotes): (anchor, line index).
     pub anchors: Vec<(String, usize)>,
 }
 
 impl Rendered {
-    fn push(&mut self, l: RLine) {
-        self.lines.push(l);
+    fn add_line(&mut self, line: RLine) {
+        self.lines.push(line);
     }
 
-    fn blank(&mut self) {
+    fn add_lines(&mut self, lines: Vec<RLine>) {
+        for line in lines {
+            self.lines.push(line);
+        }
+    }
+
+    fn add_blank_line(&mut self) {
         self.lines.push(RLine::new());
     }
 
-    /// Append `other`, prefixing its first line with `first` and the rest with `rest`.
-    fn extend_prefixed(&mut self, other: Rendered, first: &RLine, rest: &RLine) {
-        let off = self.lines.len();
-        for (i, l) in other.lines.into_iter().enumerate() {
-            let mut p = if i == 0 { first.clone() } else { rest.clone() };
-            p.append(l);
-            self.lines.push(p);
+    /// Add an already rendered part (e.g. a list item's content) with a prefix in
+    /// front of each line: `first_prefix` on its first line ("• "), `prefix` on
+    /// the others ("  "). Heading/anchor line numbers move down accordingly.
+    fn add_indented(&mut self, part: Rendered, first_prefix: &RLine, prefix: &RLine) {
+        let offset = self.lines.len();
+        for (index, line) in part.lines.into_iter().enumerate() {
+            let mut full_line = if index == 0 { first_prefix.clone() } else { prefix.clone() };
+            full_line.append(line);
+            self.lines.push(full_line);
         }
-        self.headings
-            .extend(other.headings.into_iter().map(|mut h| {
-                h.line += off;
-                h
-            }));
-        self.anchors
-            .extend(other.anchors.into_iter().map(|(a, l)| (a, l + off)));
+        for mut heading in part.headings {
+            heading.line += offset;
+            self.headings.push(heading);
+        }
+        for (anchor, line) in part.anchors {
+            self.anchors.push((anchor, line + offset));
+        }
     }
 }
 
-pub fn layout(doc: &Document, width: usize, th: &Theme) -> Rendered {
-    let ctx = Ctx { th };
-    ctx.blocks(&doc.blocks, width.max(MIN_WIDTH), 0, th.text, false)
+/// Lay out the whole document for a screen `width` columns wide.
+pub fn layout(doc: &Document, width: usize, theme: &Theme) -> Rendered {
+    let renderer = Renderer { theme };
+    let width = width.max(MIN_WIDTH);
+    renderer.blocks(&doc.blocks, width, 0, theme.text, false)
 }
 
-struct Ctx<'a> {
-    th: &'a Theme,
+/// Holds what every render function needs (just the theme for now).
+/// `<'a>` says: a Renderer borrows a Theme and must not outlive it.
+struct Renderer<'a> {
+    theme: &'a Theme,
 }
 
-impl Ctx<'_> {
-    fn blocks(
-        &self,
-        blocks: &[Block],
-        width: usize,
-        depth: usize,
-        base: Style,
-        in_item: bool,
-    ) -> Rendered {
+impl Renderer<'_> {
+    /// Render a list of blocks with a blank line between them.
+    /// `depth` = list nesting level, `base` = text style to start from,
+    /// `in_list_item` = these blocks are the content of a list item.
+    fn blocks(&self, blocks: &[Block], width: usize, depth: usize, base: Style, in_list_item: bool) -> Rendered {
         let mut out = Rendered::default();
-        for (i, b) in blocks.iter().enumerate() {
-            // Inside list items a nested list follows its text without a gap.
-            let tight = in_item && matches!(b, Block::List { .. });
-            if i > 0 && !tight {
-                out.blank();
+        for (index, block) in blocks.iter().enumerate() {
+            // Inside a list item, a nested list follows the item's text without a gap.
+            let is_list = matches!(block, Block::List { .. });
+            let skip_gap = in_list_item && is_list;
+            if index > 0 && !skip_gap {
+                out.add_blank_line();
             }
-            self.block(b, width, depth, base, &mut out);
+            self.block(block, width, depth, base, &mut out);
         }
         out
     }
 
-    fn block(&self, b: &Block, width: usize, depth: usize, base: Style, out: &mut Rendered) {
-        let th = self.th;
-        match b {
-            Block::Paragraph(runs) => {
-                for l in wrap(runs, width, base, th) {
-                    out.push(l);
-                }
-            }
-            Block::Heading {
-                level,
-                inlines,
-                anchor,
-            } => {
-                let idx = (*level as usize).clamp(1, 6) - 1;
-                let style = th.headings[idx];
-                out.headings.push(HeadingPos {
-                    level: *level,
-                    title: plain_text(inlines).trim().to_string(),
-                    anchor: anchor.clone(),
-                    line: out.lines.len(),
-                });
-                for l in wrap(inlines, width, style, th) {
-                    out.push(l);
-                }
-                match level {
-                    1 => out.push(RLine::styled(&"━".repeat(width), style)),
-                    2 => out.push(RLine::styled(&"─".repeat(width), th.dim)),
-                    _ => {}
-                }
-            }
-            Block::Quote { kind, blocks } => {
-                let (bar, label) = match kind {
-                    None => (th.quote_bar, None),
-                    Some(k) => {
-                        let (i, name) = match k {
-                            QuoteKind::Note => (0, "Note"),
-                            QuoteKind::Tip => (1, "Tip"),
-                            QuoteKind::Important => (2, "Important"),
-                            QuoteKind::Warning => (3, "Warning"),
-                            QuoteKind::Caution => (4, "Caution"),
-                        };
-                        (th.alert[i], Some(name))
-                    }
-                };
-                let prefix = RLine::styled("▎ ", bar);
-                if let Some(name) = label {
-                    let mut l = prefix.clone();
-                    l.push(name, bar, None);
-                    out.push(l);
-                }
-                let text = if kind.is_some() {
-                    base
-                } else {
-                    base.patch(th.quote_text)
-                };
-                let inner = self.blocks(blocks, width.saturating_sub(2).max(1), depth, text, false);
-                out.extend_prefixed(inner, &prefix, &prefix);
-            }
+    /// Render one block by calling the function for its kind.
+    fn block(&self, block: &Block, width: usize, depth: usize, base: Style, out: &mut Rendered) {
+        match block {
+            Block::Paragraph(runs) => out.add_lines(wrap(runs, width, base, self.theme)),
+            Block::Heading { level, inlines, anchor } => self.heading(*level, inlines, anchor, width, out),
+            Block::Quote { kind, blocks } => self.quote(*kind, blocks, width, depth, base, out),
             Block::List { start, items } => self.list(*start, items, width, depth, base, out),
             Block::Code { lang, text } => self.code(lang, text, width, out),
-            Block::Table(t) => {
-                for l in table::table(t, width, base, th) {
-                    out.push(l);
-                }
-            }
-            Block::Image { url, alt } => {
-                let label = if alt.is_empty() {
-                    "image"
-                } else {
-                    alt.as_str()
-                };
-                for chunk in hard_wrap(&format!("🖼  {label}"), width) {
-                    out.push(RLine::styled(&chunk, th.image));
-                }
-                for chunk in hard_wrap(url, width.saturating_sub(3).max(1)) {
-                    out.push(RLine::styled(&format!("   {chunk}"), th.dim));
-                }
-            }
-            Block::Html(html) => {
-                for src in html.lines() {
-                    for chunk in hard_wrap(src, width) {
-                        out.push(RLine::styled(&chunk, th.dim));
-                    }
-                }
-            }
-            Block::Footnote { label, blocks } => {
-                out.anchors.push((format!("fn-{label}"), out.lines.len()));
-                let tag = format!("[{label}] ");
-                let w = tag.width();
-                let inner = self.blocks(
-                    blocks,
-                    width.saturating_sub(w).max(1),
-                    depth,
-                    base.patch(th.dim),
-                    false,
-                );
-                out.extend_prefixed(
-                    inner,
-                    &RLine::styled(&tag, th.dim),
-                    &RLine::styled(&" ".repeat(w), th.dim),
-                );
-            }
-            Block::Rule => out.push(RLine::styled(&"─".repeat(width), th.rule)),
+            Block::Table(t) => out.add_lines(table::table(t, width, base, self.theme)),
+            Block::Image { url, alt } => self.image(url, alt, width, out),
+            Block::Html(html) => self.html(html, width, out),
+            Block::Footnote { label, blocks } => self.footnote(label, blocks, width, depth, base, out),
+            Block::Rule => out.add_line(RLine::styled(&"─".repeat(width), self.theme.rule)),
         }
     }
 
+    /// Heading text in its level's colour. H1 gets a thick underline, H2 a thin one.
+    fn heading(&self, level: u8, inlines: &[Inline], anchor: &str, width: usize, out: &mut Rendered) {
+        let theme = self.theme;
+        let index = (level as usize).clamp(1, 6) - 1; // level 1..6 → array index 0..5
+        let style = theme.headings[index];
+
+        out.headings.push(HeadingPos {
+            level,
+            title: plain_text(inlines).trim().to_string(),
+            anchor: anchor.to_string(),
+            line: out.lines.len(),
+        });
+        out.add_lines(wrap(inlines, width, style, theme));
+
+        if level == 1 {
+            out.add_line(RLine::styled(&"━".repeat(width), style));
+        } else if level == 2 {
+            out.add_line(RLine::styled(&"─".repeat(width), theme.dim));
+        }
+    }
+
+    /// A quote gets a "▎ " bar in front of every line.
+    /// GitHub alerts (`> [!NOTE]`) get a coloured bar and a title line.
+    fn quote(
+        &self,
+        kind: Option<QuoteKind>,
+        blocks: &[Block],
+        width: usize,
+        depth: usize,
+        base: Style,
+        out: &mut Rendered,
+    ) {
+        let theme = self.theme;
+        let bar_style = match kind {
+            None => theme.quote_bar,
+            Some(QuoteKind::Note) => theme.alert[0],
+            Some(QuoteKind::Tip) => theme.alert[1],
+            Some(QuoteKind::Important) => theme.alert[2],
+            Some(QuoteKind::Warning) => theme.alert[3],
+            Some(QuoteKind::Caution) => theme.alert[4],
+        };
+        let title = match kind {
+            None => None,
+            Some(QuoteKind::Note) => Some("Note"),
+            Some(QuoteKind::Tip) => Some("Tip"),
+            Some(QuoteKind::Important) => Some("Important"),
+            Some(QuoteKind::Warning) => Some("Warning"),
+            Some(QuoteKind::Caution) => Some("Caution"),
+        };
+
+        let bar = RLine::styled("▎ ", bar_style);
+        if let Some(title) = title {
+            let mut title_line = bar.clone();
+            title_line.push(title, bar_style, None);
+            out.add_line(title_line);
+        }
+
+        // Plain quotes are grey italic; alerts keep normal text.
+        let text_style = if kind.is_some() { base } else { base.patch(theme.quote_text) };
+        let inner_width = width.saturating_sub(2).max(1);
+        let content = self.blocks(blocks, inner_width, depth, text_style, false);
+        out.add_indented(content, &bar, &bar);
+    }
+
+    /// Bullet / numbered / task lists. Each item's content is rendered narrower
+    /// and indented behind its marker ("• ", "2. ", "☑ ").
     fn list(
         &self,
         start: Option<u64>,
@@ -210,91 +209,151 @@ impl Ctx<'_> {
         base: Style,
         out: &mut Rendered,
     ) {
-        let th = self.th;
-        const BULLETS: [&str; 3] = ["•", "◦", "▪"];
-        let markers: Vec<String> = items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| match (item.task, start) {
-                (Some(true), _) => "☑".to_string(),
-                (Some(false), _) => "☐".to_string(),
-                (None, Some(s)) => format!("{}.", s + i as u64),
-                (None, None) => BULLETS[depth % BULLETS.len()].to_string(),
-            })
-            .collect();
-        let marker_w = markers.iter().map(|m| m.width()).max().unwrap_or(1) + 1;
-        let inner_w = width.saturating_sub(marker_w).max(1);
+        let theme = self.theme;
 
-        // "Loose" list (an item holds several blocks): leave a gap between items.
-        let loose = items
-            .iter()
-            .any(|i| i.blocks.len() > 1 && !matches!(i.blocks[1], Block::List { .. }));
-        for (n, (item, marker)) in items.iter().zip(&markers).enumerate() {
-            if loose && n > 0 {
-                out.blank();
+        // 1. Work out every item's marker, and the widest one.
+        let mut markers: Vec<String> = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            markers.push(list_marker(item, start, index, depth));
+        }
+        let mut widest_marker = 1;
+        for marker in &markers {
+            widest_marker = widest_marker.max(marker.width());
+        }
+        let marker_width = widest_marker + 1; // + one space after the marker
+        let content_width = width.saturating_sub(marker_width).max(1);
+
+        // 2. "Loose" list (an item has several paragraphs): blank line between items.
+        let mut loose = false;
+        for item in items {
+            if item.blocks.len() > 1 && !matches!(item.blocks[1], Block::List { .. }) {
+                loose = true;
             }
-            let pad = marker_w - marker.width();
-            let first = if start.is_some() && item.task.is_none() {
-                // Right-align numbers: " 9." / "10."
-                let mut l = RLine::styled(&" ".repeat(pad - 1), base);
-                l.push(marker, th.bullet, None);
-                l.push(" ", base, None);
-                l
+        }
+
+        // 3. Render each item behind its marker.
+        for (index, item) in items.iter().enumerate() {
+            if loose && index > 0 {
+                out.add_blank_line();
+            }
+            let marker = &markers[index];
+            let padding = marker_width - marker.width();
+            let is_numbered = start.is_some() && item.task.is_none();
+
+            let mut first_prefix = RLine::new();
+            if is_numbered {
+                // Right-align numbers so " 9." and "10." line up.
+                first_prefix.push(&" ".repeat(padding - 1), base, None);
+                first_prefix.push(marker, theme.bullet, None);
+                first_prefix.push(" ", base, None);
             } else {
-                let mut l = RLine::styled(marker, th.bullet);
-                l.push(&" ".repeat(pad), base, None);
-                l
-            };
-            let rest = RLine::styled(&" ".repeat(marker_w), base);
-            let mut inner = self.blocks(&item.blocks, inner_w, depth + 1, base, true);
-            if inner.lines.is_empty() {
-                inner.blank();
+                first_prefix.push(marker, theme.bullet, None);
+                first_prefix.push(&" ".repeat(padding), base, None);
             }
-            out.extend_prefixed(inner, &first, &rest);
+            let other_prefix = RLine::styled(&" ".repeat(marker_width), base);
+
+            let mut content = self.blocks(&item.blocks, content_width, depth + 1, base, true);
+            if content.lines.is_empty() {
+                content.add_blank_line(); // empty item: still show its marker
+            }
+            out.add_indented(content, &first_prefix, &other_prefix);
         }
     }
 
+    /// Code block in a rounded box with the language in the top border:
+    ///   ╭─ rust ─────╮
+    ///   │ fn main()  │
+    ///   ╰────────────╯
     fn code(&self, lang: &str, text: &str, width: usize, out: &mut Rendered) {
-        let th = self.th;
+        let theme = self.theme;
         let text = text.replace('\t', "    ");
+
+        // Too narrow for a box: just the code.
         if width < 8 {
-            for src in text.lines() {
-                for chunk in hard_wrap(src, width) {
-                    out.push(RLine::styled(&chunk, th.code_block));
+            for source_line in text.lines() {
+                for chunk in hard_wrap(source_line, width) {
+                    out.add_line(RLine::styled(&chunk, theme.code_block));
                 }
             }
             return;
         }
-        let inner = width - 4;
-        let border = th.code_border;
 
+        let border = theme.code_border;
+        let inner_width = width - 4; // "│ " + text + " │"
+
+        // Top border with the language label.
         let mut top = RLine::styled("╭─", border);
         if !lang.is_empty() && lang.width() + 4 <= width {
-            top.push(&format!(" {lang} "), th.dim, None);
+            top.push(&format!(" {lang} "), theme.dim, None);
         }
         let fill = (width - 1).saturating_sub(top.width());
         top.push(&"─".repeat(fill), border, None);
         top.push("╮", border, None);
-        out.push(top);
+        out.add_line(top);
 
-        let src_lines: Vec<&str> = if text.is_empty() {
-            vec![""]
-        } else {
-            text.split('\n').collect()
-        };
-        for src in src_lines {
-            for chunk in hard_wrap(src, inner) {
-                let mut l = RLine::styled("│ ", border);
-                l.push(&chunk, th.code_block, None);
-                l.pad_to(width - 2, th.code_block);
-                l.push(" │", border, None);
-                out.push(l);
+        // Code lines; long lines are cut into several screen lines.
+        let source_lines: Vec<&str> = if text.is_empty() { vec![""] } else { text.split('\n').collect() };
+        for source_line in source_lines {
+            for chunk in hard_wrap(source_line, inner_width) {
+                let mut line = RLine::styled("│ ", border);
+                line.push(&chunk, theme.code_block, None);
+                line.pad_to(width - 2, theme.code_block);
+                line.push(" │", border, None);
+                out.add_line(line);
             }
         }
-        out.push(RLine::styled(
-            &format!("╰{}╯", "─".repeat(width - 2)),
-            border,
-        ));
+
+        out.add_line(RLine::styled(&format!("╰{}╯", "─".repeat(width - 2)), border));
+    }
+
+    /// Placeholder until images are drawn for real (Phase 7).
+    fn image(&self, url: &str, alt: &str, width: usize, out: &mut Rendered) {
+        let theme = self.theme;
+        let label = if alt.is_empty() { "image" } else { alt };
+        for chunk in hard_wrap(&format!("🖼  {label}"), width) {
+            out.add_line(RLine::styled(&chunk, theme.image));
+        }
+        let url_width = width.saturating_sub(3).max(1);
+        for chunk in hard_wrap(url, url_width) {
+            out.add_line(RLine::styled(&format!("   {chunk}"), theme.dim));
+        }
+    }
+
+    /// Raw HTML is shown as-is, dimmed.
+    fn html(&self, html: &str, width: usize, out: &mut Rendered) {
+        for source_line in html.lines() {
+            for chunk in hard_wrap(source_line, width) {
+                out.add_line(RLine::styled(&chunk, self.theme.dim));
+            }
+        }
+    }
+
+    /// "[1] footnote text", dimmed, with an anchor so `[1]` links can jump here.
+    fn footnote(&self, label: &str, blocks: &[Block], width: usize, depth: usize, base: Style, out: &mut Rendered) {
+        let theme = self.theme;
+        out.anchors.push((format!("fn-{label}"), out.lines.len()));
+
+        let tag = format!("[{label}] ");
+        let tag_width = tag.width();
+        let content_width = width.saturating_sub(tag_width).max(1);
+        let content = self.blocks(blocks, content_width, depth, base.patch(theme.dim), false);
+
+        let first_prefix = RLine::styled(&tag, theme.dim);
+        let other_prefix = RLine::styled(&" ".repeat(tag_width), theme.dim);
+        out.add_indented(content, &first_prefix, &other_prefix);
+    }
+}
+
+/// The marker in front of a list item: "☑", "☐", "3." or a bullet.
+fn list_marker(item: &ListItem, start: Option<u64>, index: usize, depth: usize) -> String {
+    match item.task {
+        Some(true) => return "☑".to_string(),
+        Some(false) => return "☐".to_string(),
+        None => {}
+    }
+    match start {
+        Some(first_number) => format!("{}.", first_number + index as u64),
+        None => BULLETS[depth % BULLETS.len()].to_string(),
     }
 }
 
@@ -303,22 +362,28 @@ mod tests {
     use super::*;
     use crate::doc::parse;
 
+    fn plain_lines(rendered: &Rendered) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in &rendered.lines {
+            out.push(line.plain());
+        }
+        out
+    }
+
     #[test]
     fn no_line_exceeds_width_for_samples() {
-        let th = Theme::dark();
-        for src in [
-            include_str!("../../samples/basic.md"),
-            include_str!("../../samples/features.md"),
-        ] {
-            let doc = parse(src);
+        let theme = Theme::dark();
+        let samples = [include_str!("../../samples/basic.md"), include_str!("../../samples/features.md")];
+        for source in samples {
+            let doc = parse(source);
             for width in MIN_WIDTH..=140 {
-                let r = layout(&doc, width, &th);
-                for (i, l) in r.lines.iter().enumerate() {
+                let rendered = layout(&doc, width, &theme);
+                for (index, line) in rendered.lines.iter().enumerate() {
                     assert!(
-                        l.width() <= width,
-                        "width {width}, line {i} is {}: {:?}",
-                        l.width(),
-                        l.plain()
+                        line.width() <= width,
+                        "width {width}, line {index} is {}: {:?}",
+                        line.width(),
+                        line.plain()
                     );
                 }
             }
@@ -330,34 +395,34 @@ mod tests {
     #[ignore]
     fn dump_sample() {
         let doc = parse(include_str!("../../samples/features.md"));
-        for l in layout(&doc, 50, &Theme::dark()).lines {
-            println!("|{}", l.plain());
+        for line in layout(&doc, 50, &Theme::dark()).lines {
+            println!("|{}", line.plain());
         }
     }
 
     #[test]
     fn headings_record_line_positions() {
         let doc = parse("# One\n\ntext\n\n## Two\n\n- item\n");
-        let r = layout(&doc, 40, &Theme::dark());
-        let pos: Vec<(u8, usize)> = r.headings.iter().map(|h| (h.level, h.line)).collect();
+        let rendered = layout(&doc, 40, &Theme::dark());
         // "# One" + underline + blank + "text" + blank → "## Two" at line 5
-        assert_eq!(pos, [(1, 0), (2, 5)]);
-        assert_eq!(r.lines[5].plain(), "Two");
+        assert_eq!(rendered.headings.len(), 2);
+        assert_eq!((rendered.headings[0].level, rendered.headings[0].line), (1, 0));
+        assert_eq!((rendered.headings[1].level, rendered.headings[1].line), (2, 5));
+        assert_eq!(rendered.lines[5].plain(), "Two");
     }
 
     #[test]
     fn list_markers_and_nesting() {
         let doc = parse("1. a\n2. b\n   - c\n");
-        let r = layout(&doc, 40, &Theme::dark());
-        let text: Vec<String> = r.lines.iter().map(|l| l.plain()).collect();
-        assert_eq!(text, ["1. a", "2. b", "   ◦ c"]);
+        let rendered = layout(&doc, 40, &Theme::dark());
+        assert_eq!(plain_lines(&rendered), ["1. a", "2. b", "   ◦ c"]);
     }
 
     #[test]
     fn code_block_box() {
         let doc = parse("```rs\nlet x = 1;\n```\n");
-        let r = layout(&doc, 24, &Theme::dark());
-        let text: Vec<String> = r.lines.iter().map(|l| l.plain()).collect();
+        let rendered = layout(&doc, 24, &Theme::dark());
+        let text = plain_lines(&rendered);
         assert_eq!(text[0], "╭─ rs ─────────────────╮");
         assert_eq!(text[1], "│ let x = 1;           │");
         assert_eq!(text[2], "╰──────────────────────╯");
@@ -366,17 +431,7 @@ mod tests {
     #[test]
     fn table_grid() {
         let doc = parse("| a | bb |\n|---|---:|\n| 1 | 2 |\n");
-        let r = layout(&doc, 40, &Theme::dark());
-        let text: Vec<String> = r.lines.iter().map(|l| l.plain()).collect();
-        assert_eq!(
-            text,
-            [
-                "┌───┬────┐",
-                "│ a │ bb │",
-                "├───┼────┤",
-                "│ 1 │  2 │",
-                "└───┴────┘"
-            ]
-        );
+        let rendered = layout(&doc, 40, &Theme::dark());
+        assert_eq!(plain_lines(&rendered), ["┌───┬────┐", "│ a │ bb │", "├───┼────┤", "│ 1 │  2 │", "└───┴────┘"]);
     }
 }

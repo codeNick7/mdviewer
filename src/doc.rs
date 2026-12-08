@@ -1,14 +1,24 @@
-//! Document model + parser.
+//! doc.rs — the Document model and the parser that builds it.
 //!
-//! pulldown-cmark only gives us a stream of events; this module turns that stream into
-//! our own tree of blocks, which the renderer lays out for a given screen width.
+//! How it fits in:
+//!   file text ──parse()──▶ Document (this file) ──render::layout()──▶ screen lines
+//!
+//! The `pulldown-cmark` library reads Markdown and gives us a flat stream of
+//! "events" such as: Start(Heading), Text("Hello"), End(Heading), Start(List), ...
+//! This file turns that flat stream into a tree (a Document made of Blocks), which
+//! is much easier for the renderer to lay out.
 
 use std::collections::HashMap;
 
-use pulldown_cmark::{
-    Alignment as PAlign, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
-};
+use pulldown_cmark::{Alignment as PAlign, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+// ===========================================================================
+// The Document model
+// ===========================================================================
+
+/// Text styling that can be switched on inside a paragraph.
+/// (`derive(...)` asks the compiler to write common helper code for us,
+/// e.g. `Default` gives an all-false value, `PartialEq` allows `==`.)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InlineStyle {
     pub bold: bool,
@@ -17,11 +27,13 @@ pub struct InlineStyle {
     pub code: bool,
 }
 
+/// A piece of a paragraph: some text, an image, or a forced line break.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inline {
     Text {
         text: String,
         style: InlineStyle,
+        /// Where the text links to, if it is part of a link.
         link: Option<String>,
     },
     Image {
@@ -31,6 +43,7 @@ pub enum Inline {
     LineBreak,
 }
 
+/// Column alignment in a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     None,
@@ -39,6 +52,7 @@ pub enum Align {
     Right,
 }
 
+/// GitHub "alert" quotes: `> [!NOTE]`, `> [!WARNING]`, ...
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteKind {
     Note,
@@ -50,6 +64,7 @@ pub enum QuoteKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListItem {
+    /// `Some(true)` = `- [x]`, `Some(false)` = `- [ ]`, `None` = normal item.
     pub task: Option<bool>,
     pub blocks: Vec<Block>,
 }
@@ -57,19 +72,24 @@ pub struct ListItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Table {
     pub aligns: Vec<Align>,
+    /// One entry per column; each cell is a list of inlines.
     pub header: Vec<Vec<Inline>>,
+    /// Rows → cells → inlines.
     pub rows: Vec<Vec<Vec<Inline>>>,
 }
 
+/// One block of the document. Lists, quotes and footnotes contain more blocks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Heading {
         level: u8,
         inlines: Vec<Inline>,
+        /// Link target for this heading, e.g. "getting-started".
         anchor: String,
     },
     Paragraph(Vec<Inline>),
     List {
+        /// `Some(n)` for a numbered list starting at n, `None` for bullets.
         start: Option<u64>,
         items: Vec<ListItem>,
     },
@@ -99,460 +119,532 @@ pub struct Document {
     pub blocks: Vec<Block>,
 }
 
+// ===========================================================================
+// Public helpers
+// ===========================================================================
+
+/// Parse Markdown text into a Document.
 pub fn parse(src: &str) -> Document {
-    let opts = Options::ENABLE_TABLES
+    // Turn on the GitHub extensions we support. `|` combines the option flags.
+    let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let mut b = Builder::default();
-    for ev in Parser::new_ext(src, opts) {
-        b.event(ev);
+
+    let mut builder = Builder::default();
+    for event in Parser::new_ext(src, options) {
+        builder.handle_event(event);
     }
-    b.finish()
+    builder.finish()
 }
 
-/// Plain text of a run of inlines (used for heading titles, slugs, table sizing).
+/// The plain text of some inlines, without styling (for titles, slugs, sizing).
 pub fn plain_text(inlines: &[Inline]) -> String {
-    let mut s = String::new();
-    for i in inlines {
-        match i {
-            Inline::Text { text, .. } => s.push_str(text),
-            Inline::Image { alt, .. } => s.push_str(alt),
-            Inline::LineBreak => s.push(' '),
+    let mut text = String::new();
+    for inline in inlines {
+        match inline {
+            Inline::Text { text: t, .. } => text.push_str(t),
+            Inline::Image { alt, .. } => text.push_str(alt),
+            Inline::LineBreak => text.push(' '),
         }
     }
-    s
+    text
 }
 
-/// GitHub-style heading anchor: lowercase, drop punctuation, spaces → '-'.
+/// GitHub-style heading anchor: "What's New?" → "whats-new".
+/// Lowercase, spaces become '-', punctuation is dropped.
 pub fn slugify(title: &str) -> String {
-    title
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter_map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                Some(c)
-            } else if c == ' ' {
-                Some('-')
-            } else {
-                None
-            }
-        })
-        .collect()
+    let mut slug = String::new();
+    for c in title.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            slug.push(c);
+        } else if c == ' ' {
+            slug.push('-');
+        }
+        // anything else (punctuation) is skipped
+    }
+    slug
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// The Builder: turns the event stream into a tree
+// ===========================================================================
+//
+// Idea: keep a stack of "open containers". Start(List) pushes a List container,
+// End(List) pops it and adds the finished List block to whatever is now on top.
+// Text inside a paragraph/heading is collected in `open_text` until it ends.
 
-enum Frame {
+/// An open container on the builder's stack.
+enum Container {
     Root(Vec<Block>),
-    Quote {
-        kind: Option<QuoteKind>,
-        blocks: Vec<Block>,
-    },
-    List {
-        start: Option<u64>,
-        items: Vec<ListItem>,
-    },
-    Item {
-        task: Option<bool>,
-        blocks: Vec<Block>,
-    },
-    Footnote {
-        label: String,
-        blocks: Vec<Block>,
-    },
+    Quote { kind: Option<QuoteKind>, blocks: Vec<Block> },
+    List { start: Option<u64>, items: Vec<ListItem> },
+    Item { task: Option<bool>, blocks: Vec<Block> },
+    Footnote { label: String, blocks: Vec<Block> },
 }
 
-enum InlineKind {
+/// What kind of block the text being collected belongs to.
+enum TextKind {
     Paragraph,
     Heading(u8),
 }
 
-struct TableBuilder {
+/// Text being collected for a paragraph or heading.
+struct OpenText {
+    kind: TextKind,
+    runs: Vec<Inline>,
+}
+
+/// A fenced/indented code block being collected.
+struct OpenCode {
+    lang: String,
+    text: String,
+}
+
+/// An image whose alt text is being collected (alt text arrives as Text events).
+struct OpenImage {
+    url: String,
+    alt: String,
+}
+
+/// A table being collected, row by row, cell by cell.
+struct OpenTable {
     aligns: Vec<Align>,
     header: Vec<Vec<Inline>>,
     rows: Vec<Vec<Vec<Inline>>>,
-    row: Vec<Vec<Inline>>,
-    cell: Option<Vec<Inline>>,
+    current_row: Vec<Vec<Inline>>,
+    current_cell: Option<Vec<Inline>>,
 }
 
 #[derive(Default)]
 struct Builder {
-    stack: Vec<Frame>,
-    inline: Option<(InlineKind, Vec<Inline>)>,
-    bold: u32,
-    italic: u32,
-    strike: u32,
-    links: Vec<String>,
-    code: Option<(String, String)>,
-    html: Option<String>,
-    table: Option<TableBuilder>,
-    image: Option<(String, String)>,
-    in_metadata: bool,
-    slugs: HashMap<String, usize>,
+    stack: Vec<Container>,
+    open_text: Option<OpenText>,
+    open_code: Option<OpenCode>,
+    open_html: Option<String>,
+    open_table: Option<OpenTable>,
+    open_image: Option<OpenImage>,
+    /// Counters, because emphasis can nest: **bold *both* bold**.
+    bold_depth: u32,
+    italic_depth: u32,
+    strike_depth: u32,
+    /// Links can nest in theory; the innermost one wins.
+    link_stack: Vec<String>,
+    /// Inside the YAML front matter at the top of the file (not shown).
+    in_front_matter: bool,
+    /// How many times each heading slug was used, to make anchors unique.
+    slug_counts: HashMap<String, usize>,
 }
 
 impl Builder {
+    /// Called after the last event: close everything and return the Document.
     fn finish(mut self) -> Document {
-        self.close_inline();
-        // Unwind anything left open (malformed input) into the root.
+        self.close_text();
+        // Malformed input may leave containers open; close them all.
         while self.stack.len() > 1 {
-            self.pop_frame();
+            self.close_container();
         }
         match self.stack.pop() {
-            Some(Frame::Root(blocks)) => Document { blocks },
+            Some(Container::Root(blocks)) => Document { blocks },
             _ => Document::default(),
         }
     }
 
-    fn blocks_mut(&mut self) -> &mut Vec<Block> {
+    /// The block list that new blocks should be added to (top of the stack).
+    /// `&mut` means: we hand out a reference that the caller may change.
+    fn current_blocks(&mut self) -> &mut Vec<Block> {
         if self.stack.is_empty() {
-            self.stack.push(Frame::Root(Vec::new()));
+            self.stack.push(Container::Root(Vec::new()));
         }
-        match self.stack.last_mut().unwrap() {
-            Frame::Root(b) | Frame::Quote { blocks: b, .. } | Frame::Item { blocks: b, .. } => b,
-            Frame::Footnote { blocks: b, .. } => b,
-            Frame::List { items, .. } => {
-                // Blocks directly inside a list (shouldn't happen) go into a new item.
+        // `unwrap()` is safe here: we just made sure the stack is not empty.
+        let top = self.stack.last_mut().unwrap();
+        match top {
+            Container::Root(blocks) => blocks,
+            Container::Quote { blocks, .. } => blocks,
+            Container::Item { blocks, .. } => blocks,
+            Container::Footnote { blocks, .. } => blocks,
+            Container::List { items, .. } => {
+                // A block directly inside a list (should not happen): put it in an item.
                 if items.is_empty() {
-                    items.push(ListItem {
-                        task: None,
-                        blocks: Vec::new(),
-                    });
+                    items.push(ListItem { task: None, blocks: Vec::new() });
                 }
-                &mut items.last_mut().unwrap().blocks
+                // `unwrap()` is safe: the list has at least one item (see just above).
+                let last_item = items.last_mut().unwrap();
+                &mut last_item.blocks
             }
         }
     }
 
-    fn push_block(&mut self, b: Block) {
-        self.blocks_mut().push(b);
+    fn add_block(&mut self, block: Block) {
+        self.current_blocks().push(block);
     }
 
-    fn pop_frame(&mut self) {
-        self.close_inline();
-        let Some(frame) = self.stack.pop() else {
-            return;
+    /// Pop the top container and add it, as a finished block, to its parent.
+    fn close_container(&mut self) {
+        self.close_text();
+        let container = match self.stack.pop() {
+            Some(c) => c,
+            None => return,
         };
-        match frame {
-            Frame::Root(blocks) => self.stack.push(Frame::Root(blocks)),
-            Frame::Quote { kind, blocks } => self.push_block(Block::Quote { kind, blocks }),
-            Frame::List { start, items } => self.push_block(Block::List { start, items }),
-            Frame::Footnote { label, blocks } => self.push_block(Block::Footnote { label, blocks }),
-            Frame::Item { task, blocks } => {
-                if let Some(Frame::List { items, .. }) = self.stack.last_mut() {
+        match container {
+            Container::Root(blocks) => {
+                // Never close the root: put it back.
+                self.stack.push(Container::Root(blocks));
+            }
+            Container::Quote { kind, blocks } => {
+                self.add_block(Block::Quote { kind, blocks });
+            }
+            Container::List { start, items } => {
+                self.add_block(Block::List { start, items });
+            }
+            Container::Footnote { label, blocks } => {
+                self.add_block(Block::Footnote { label, blocks });
+            }
+            Container::Item { task, blocks } => {
+                // A finished item goes into the list that contains it.
+                if let Some(Container::List { items, .. }) = self.stack.last_mut() {
                     items.push(ListItem { task, blocks });
                 } else {
-                    self.blocks_mut().extend(blocks);
+                    self.current_blocks().extend(blocks);
                 }
             }
         }
     }
 
-    fn style(&self) -> InlineStyle {
+    /// The text style that applies right now (inside how many **, *, ~~).
+    fn current_style(&self) -> InlineStyle {
         InlineStyle {
-            bold: self.bold > 0,
-            italic: self.italic > 0,
-            strike: self.strike > 0,
+            bold: self.bold_depth > 0,
+            italic: self.italic_depth > 0,
+            strike: self.strike_depth > 0,
             code: false,
         }
     }
 
-    fn push_inline(&mut self, inline: Inline) {
-        if let Some(t) = &mut self.table {
-            if let Some(cell) = &mut t.cell {
+    /// Add an inline to whatever is collecting text right now.
+    fn add_inline(&mut self, inline: Inline) {
+        // Inside a table, text goes into the current cell.
+        if let Some(table) = &mut self.open_table {
+            if let Some(cell) = &mut table.current_cell {
                 cell.push(inline);
             }
             return;
         }
-        if self.inline.is_none() {
-            // Tight list items carry text without a Paragraph wrapper.
-            self.inline = Some((InlineKind::Paragraph, Vec::new()));
+        // Items of a "tight" list carry text without a Paragraph around it,
+        // so start a paragraph if none is open.
+        if self.open_text.is_none() {
+            self.open_text = Some(OpenText { kind: TextKind::Paragraph, runs: Vec::new() });
         }
-        self.inline.as_mut().unwrap().1.push(inline);
+        if let Some(open) = &mut self.open_text {
+            open.runs.push(inline);
+        }
     }
 
-    fn text(&mut self, text: &str, code: bool) {
-        if self.in_metadata {
+    /// A piece of text arrived. Where it goes depends on what is open.
+    fn add_text(&mut self, text: &str, is_code: bool) {
+        if self.in_front_matter {
             return;
         }
-        if let Some((_, alt)) = &mut self.image {
-            alt.push_str(text);
+        if let Some(image) = &mut self.open_image {
+            image.alt.push_str(text);
             return;
         }
-        if let Some((_, body)) = &mut self.code {
-            body.push_str(text);
+        if let Some(code) = &mut self.open_code {
+            code.text.push_str(text);
             return;
         }
-        if let Some(h) = &mut self.html {
-            h.push_str(text);
+        if let Some(html) = &mut self.open_html {
+            html.push_str(text);
             return;
         }
-        let mut style = self.style();
-        style.code = code;
-        self.push_inline(Inline::Text {
-            text: text.to_string(),
-            style,
-            link: self.links.last().cloned(),
-        });
+        let mut style = self.current_style();
+        style.code = is_code;
+        let link = self.link_stack.last().cloned();
+        self.add_inline(Inline::Text { text: text.to_string(), style, link });
     }
 
-    fn close_inline(&mut self) {
-        let Some((kind, runs)) = self.inline.take() else {
-            return;
+    /// The paragraph or heading being collected is complete: turn it into a block.
+    fn close_text(&mut self) {
+        // `take()` moves the value out and leaves `None` behind.
+        let open = match self.open_text.take() {
+            Some(open) => open,
+            None => return,
         };
-        match kind {
-            InlineKind::Paragraph => {
-                let meaningful: Vec<&Inline> = runs
-                    .iter()
-                    .filter(|i| !matches!(i, Inline::Text { text, .. } if text.trim().is_empty()))
-                    .collect();
-                if meaningful.is_empty() {
-                    return;
-                }
-                if let [Inline::Image { url, alt }] = meaningful.as_slice() {
-                    let b = Block::Image {
-                        url: url.clone(),
-                        alt: alt.clone(),
-                    };
-                    self.push_block(b);
-                } else {
-                    self.push_block(Block::Paragraph(runs));
-                }
-            }
-            InlineKind::Heading(level) => {
-                let base = slugify(&plain_text(&runs));
-                let n = self.slugs.entry(base.clone()).or_insert(0);
-                let anchor = if *n == 0 { base } else { format!("{base}-{n}") };
-                *n += 1;
-                self.push_block(Block::Heading {
-                    level,
-                    inlines: runs,
-                    anchor,
-                });
-            }
+        match open.kind {
+            TextKind::Paragraph => self.finish_paragraph(open.runs),
+            TextKind::Heading(level) => self.finish_heading(level, open.runs),
         }
     }
 
-    fn event(&mut self, ev: Event) {
-        match ev {
-            Event::Start(tag) => self.start(tag),
-            Event::End(tag) => self.end(tag),
-            Event::Text(t) => self.text(&t, false),
-            Event::Code(t) | Event::InlineMath(t) => self.text(&t, true),
-            Event::DisplayMath(t) => {
-                self.close_inline();
-                self.push_block(Block::Code {
-                    lang: "math".into(),
-                    text: t.to_string(),
-                });
+    fn finish_paragraph(&mut self, runs: Vec<Inline>) {
+        // Ignore paragraphs that are only whitespace.
+        let mut meaningful: Vec<&Inline> = Vec::new();
+        for run in &runs {
+            if !is_blank_text(run) {
+                meaningful.push(run);
             }
-            Event::Html(t) => {
-                if let Some(h) = &mut self.html {
-                    h.push_str(&t);
+        }
+        if meaningful.is_empty() {
+            return;
+        }
+        // A paragraph holding just one image becomes an image block (shown large).
+        if meaningful.len() == 1 {
+            if let Inline::Image { url, alt } = meaningful[0] {
+                let block = Block::Image { url: url.clone(), alt: alt.clone() };
+                self.add_block(block);
+                return;
+            }
+        }
+        self.add_block(Block::Paragraph(runs));
+    }
+
+    fn finish_heading(&mut self, level: u8, runs: Vec<Inline>) {
+        // Same title twice → "title", "title-1", "title-2" (like GitHub).
+        let base = slugify(&plain_text(&runs));
+        let used_before = self.slug_counts.get(&base).copied().unwrap_or(0);
+        self.slug_counts.insert(base.clone(), used_before + 1);
+        let anchor = if used_before == 0 { base } else { format!("{base}-{used_before}") };
+        self.add_block(Block::Heading { level, inlines: runs, anchor });
+    }
+
+    // ---- events ------------------------------------------------------------
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Start(tag) => self.handle_start(tag),
+            Event::End(tag) => self.handle_end(tag),
+            Event::Text(text) => self.add_text(&text, false),
+            Event::Code(text) => self.add_text(&text, true),
+            Event::InlineMath(text) => self.add_text(&text, true),
+            Event::DisplayMath(text) => {
+                self.close_text();
+                self.add_block(Block::Code { lang: "math".to_string(), text: text.to_string() });
+            }
+            Event::Html(text) => {
+                if let Some(html) = &mut self.open_html {
+                    html.push_str(&text);
                 }
             }
-            Event::InlineHtml(t) => {
-                let tag = t.trim().to_ascii_lowercase();
-                if tag.starts_with("<br") {
-                    self.push_inline(Inline::LineBreak);
+            Event::InlineHtml(tag) => {
+                // Only <br> means something to us. Other inline tags (<kbd>, <sup>…)
+                // are dropped; the text between them still shows.
+                if tag.trim().to_ascii_lowercase().starts_with("<br") {
+                    self.add_inline(Inline::LineBreak);
                 }
-                // Other inline tags (<kbd>, <sup>, …) are dropped; their text still shows.
             }
-            Event::SoftBreak => self.text(" ", false),
-            Event::HardBreak => self.push_inline(Inline::LineBreak),
+            Event::SoftBreak => self.add_text(" ", false),
+            Event::HardBreak => self.add_inline(Inline::LineBreak),
             Event::Rule => {
-                self.close_inline();
-                self.push_block(Block::Rule);
+                self.close_text();
+                self.add_block(Block::Rule);
             }
             Event::FootnoteReference(label) => {
-                let mut style = self.style();
-                style.code = false;
-                self.push_inline(Inline::Text {
-                    text: format!("[{label}]"),
-                    style,
-                    link: Some(format!("#fn-{label}")),
-                });
+                let style = self.current_style();
+                self.add_inline(Inline::Text { text: format!("[{label}]"), style, link: Some(format!("#fn-{label}")) });
             }
             Event::TaskListMarker(done) => {
-                if let Some(Frame::Item { task, .. }) = self.stack.last_mut() {
+                if let Some(Container::Item { task, .. }) = self.stack.last_mut() {
                     *task = Some(done);
                 }
             }
         }
     }
 
-    fn start(&mut self, tag: Tag) {
+    fn handle_start(&mut self, tag: Tag) {
         match tag {
             Tag::Paragraph => {
-                if self.table.is_none() {
-                    self.close_inline();
-                    self.inline = Some((InlineKind::Paragraph, Vec::new()));
+                // Table cells collect their own text; no paragraphs inside tables.
+                if self.open_table.is_none() {
+                    self.close_text();
+                    self.open_text = Some(OpenText { kind: TextKind::Paragraph, runs: Vec::new() });
                 }
             }
             Tag::Heading { level, .. } => {
-                self.close_inline();
-                self.inline = Some((InlineKind::Heading(level as u8), Vec::new()));
+                self.close_text();
+                let level_number = level as u8;
+                self.open_text = Some(OpenText { kind: TextKind::Heading(level_number), runs: Vec::new() });
             }
             Tag::BlockQuote(kind) => {
-                self.close_inline();
-                let kind = kind.map(|k| match k {
-                    BlockQuoteKind::Note => QuoteKind::Note,
-                    BlockQuoteKind::Tip => QuoteKind::Tip,
-                    BlockQuoteKind::Important => QuoteKind::Important,
-                    BlockQuoteKind::Warning => QuoteKind::Warning,
-                    BlockQuoteKind::Caution => QuoteKind::Caution,
-                });
-                self.stack.push(Frame::Quote {
-                    kind,
-                    blocks: Vec::new(),
-                });
+                self.close_text();
+                let kind = convert_quote_kind(kind);
+                self.stack.push(Container::Quote { kind, blocks: Vec::new() });
             }
             Tag::CodeBlock(kind) => {
-                self.close_inline();
-                let lang = match kind {
-                    CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().unwrap_or("").to_string()
-                    }
-                    CodeBlockKind::Indented => String::new(),
-                };
-                self.code = Some((lang, String::new()));
+                self.close_text();
+                let lang = code_language(&kind);
+                self.open_code = Some(OpenCode { lang, text: String::new() });
             }
             Tag::HtmlBlock => {
-                self.close_inline();
-                self.html = Some(String::new());
+                self.close_text();
+                self.open_html = Some(String::new());
             }
             Tag::List(start) => {
-                self.close_inline();
-                self.stack.push(Frame::List {
-                    start,
-                    items: Vec::new(),
-                });
+                self.close_text();
+                self.stack.push(Container::List { start, items: Vec::new() });
             }
             Tag::Item => {
-                self.close_inline();
-                self.stack.push(Frame::Item {
-                    task: None,
-                    blocks: Vec::new(),
-                });
+                self.close_text();
+                self.stack.push(Container::Item { task: None, blocks: Vec::new() });
             }
             Tag::FootnoteDefinition(label) => {
-                self.close_inline();
-                self.stack.push(Frame::Footnote {
-                    label: label.to_string(),
-                    blocks: Vec::new(),
-                });
+                self.close_text();
+                self.stack.push(Container::Footnote { label: label.to_string(), blocks: Vec::new() });
             }
-            Tag::Table(aligns) => {
-                self.close_inline();
-                self.table = Some(TableBuilder {
-                    aligns: aligns
-                        .into_iter()
-                        .map(|a| match a {
-                            PAlign::None => Align::None,
-                            PAlign::Left => Align::Left,
-                            PAlign::Center => Align::Center,
-                            PAlign::Right => Align::Right,
-                        })
-                        .collect(),
+            Tag::Table(source_aligns) => {
+                self.close_text();
+                let mut aligns = Vec::new();
+                for a in source_aligns {
+                    aligns.push(convert_align(a));
+                }
+                self.open_table = Some(OpenTable {
+                    aligns,
                     header: Vec::new(),
                     rows: Vec::new(),
-                    row: Vec::new(),
-                    cell: None,
+                    current_row: Vec::new(),
+                    current_cell: None,
                 });
             }
             Tag::TableHead | Tag::TableRow => {
-                if let Some(t) = &mut self.table {
-                    t.row.clear();
+                if let Some(table) = &mut self.open_table {
+                    table.current_row.clear();
                 }
             }
             Tag::TableCell => {
-                if let Some(t) = &mut self.table {
-                    t.cell = Some(Vec::new());
+                if let Some(table) = &mut self.open_table {
+                    table.current_cell = Some(Vec::new());
                 }
             }
-            Tag::Emphasis => self.italic += 1,
-            Tag::Strong => self.bold += 1,
-            Tag::Strikethrough => self.strike += 1,
-            Tag::Link { dest_url, .. } => self.links.push(dest_url.to_string()),
-            Tag::Image { dest_url, .. } => self.image = Some((dest_url.to_string(), String::new())),
-            Tag::MetadataBlock(_) => self.in_metadata = true,
-            _ => {}
+            Tag::Emphasis => self.italic_depth += 1,
+            Tag::Strong => self.bold_depth += 1,
+            Tag::Strikethrough => self.strike_depth += 1,
+            Tag::Link { dest_url, .. } => self.link_stack.push(dest_url.to_string()),
+            Tag::Image { dest_url, .. } => {
+                self.open_image = Some(OpenImage { url: dest_url.to_string(), alt: String::new() });
+            }
+            Tag::MetadataBlock(_) => self.in_front_matter = true,
+            _ => {} // tags we don't use (definition lists, sub/superscript…)
         }
     }
 
-    fn end(&mut self, tag: TagEnd) {
+    fn handle_end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Paragraph | TagEnd::Heading(_) => {
-                if self.table.is_none() {
-                    self.close_inline();
+                if self.open_table.is_none() {
+                    self.close_text();
                 }
             }
             TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item | TagEnd::FootnoteDefinition => {
-                self.pop_frame()
+                self.close_container();
             }
             TagEnd::CodeBlock => {
-                if let Some((lang, mut text)) = self.code.take() {
-                    if text.ends_with('\n') {
-                        text.pop();
+                if let Some(mut code) = self.open_code.take() {
+                    // The code text ends with a newline; drop it.
+                    if code.text.ends_with('\n') {
+                        code.text.pop();
                     }
-                    self.push_block(Block::Code { lang, text });
+                    self.add_block(Block::Code { lang: code.lang, text: code.text });
                 }
             }
             TagEnd::HtmlBlock => {
-                if let Some(h) = self.html.take() {
-                    let h = h.trim_end().to_string();
-                    if !h.is_empty() {
-                        self.push_block(Block::Html(h));
+                if let Some(html) = self.open_html.take() {
+                    let html = html.trim_end().to_string();
+                    if !html.is_empty() {
+                        self.add_block(Block::Html(html));
                     }
                 }
             }
             TagEnd::TableCell => {
-                if let Some(t) = &mut self.table
-                    && let Some(cell) = t.cell.take()
-                {
-                    t.row.push(cell);
+                if let Some(table) = &mut self.open_table {
+                    if let Some(cell) = table.current_cell.take() {
+                        table.current_row.push(cell);
+                    }
                 }
             }
             TagEnd::TableHead => {
-                if let Some(t) = &mut self.table {
-                    t.header = std::mem::take(&mut t.row);
+                if let Some(table) = &mut self.open_table {
+                    // `mem::take` moves the row out and leaves an empty Vec behind.
+                    table.header = std::mem::take(&mut table.current_row);
                 }
             }
             TagEnd::TableRow => {
-                if let Some(t) = &mut self.table {
-                    let row = std::mem::take(&mut t.row);
-                    t.rows.push(row);
+                if let Some(table) = &mut self.open_table {
+                    let row = std::mem::take(&mut table.current_row);
+                    table.rows.push(row);
                 }
             }
             TagEnd::Table => {
-                if let Some(t) = self.table.take() {
-                    self.push_block(Block::Table(Table {
-                        aligns: t.aligns,
-                        header: t.header,
-                        rows: t.rows,
+                if let Some(table) = self.open_table.take() {
+                    self.add_block(Block::Table(Table {
+                        aligns: table.aligns,
+                        header: table.header,
+                        rows: table.rows,
                     }));
                 }
             }
-            TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
-            TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
-            TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
+            TagEnd::Emphasis => self.italic_depth = self.italic_depth.saturating_sub(1),
+            TagEnd::Strong => self.bold_depth = self.bold_depth.saturating_sub(1),
+            TagEnd::Strikethrough => self.strike_depth = self.strike_depth.saturating_sub(1),
             TagEnd::Link => {
-                self.links.pop();
+                self.link_stack.pop();
             }
             TagEnd::Image => {
-                if let Some((url, alt)) = self.image.take() {
-                    self.push_inline(Inline::Image { url, alt });
+                if let Some(image) = self.open_image.take() {
+                    self.add_inline(Inline::Image { url: image.url, alt: image.alt });
                 }
             }
-            TagEnd::MetadataBlock(_) => self.in_metadata = false,
+            TagEnd::MetadataBlock(_) => self.in_front_matter = false,
             _ => {}
         }
     }
 }
+
+// ===========================================================================
+// Small conversions from pulldown-cmark's types to ours
+// ===========================================================================
+
+fn is_blank_text(inline: &Inline) -> bool {
+    match inline {
+        Inline::Text { text, .. } => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn convert_quote_kind(kind: Option<BlockQuoteKind>) -> Option<QuoteKind> {
+    match kind {
+        None => None,
+        Some(BlockQuoteKind::Note) => Some(QuoteKind::Note),
+        Some(BlockQuoteKind::Tip) => Some(QuoteKind::Tip),
+        Some(BlockQuoteKind::Important) => Some(QuoteKind::Important),
+        Some(BlockQuoteKind::Warning) => Some(QuoteKind::Warning),
+        Some(BlockQuoteKind::Caution) => Some(QuoteKind::Caution),
+    }
+}
+
+fn convert_align(a: PAlign) -> Align {
+    match a {
+        PAlign::None => Align::None,
+        PAlign::Left => Align::Left,
+        PAlign::Center => Align::Center,
+        PAlign::Right => Align::Right,
+    }
+}
+
+/// "```rust title=x" → "rust". Indented code blocks have no language.
+fn code_language(kind: &CodeBlockKind) -> String {
+    match kind {
+        CodeBlockKind::Fenced(info) => match info.split_whitespace().next() {
+            Some(first_word) => first_word.to_string(),
+            None => String::new(),
+        },
+        CodeBlockKind::Indented => String::new(),
+    }
+}
+
+// ===========================================================================
+// Tests — run with `cargo test`
+// ===========================================================================
 
 #[cfg(test)]
 mod tests {
@@ -567,60 +659,49 @@ mod tests {
 
     #[test]
     fn duplicate_headings_get_numbered_anchors() {
-        let d = parse("# A\n\n# A\n\n# A\n");
-        let anchors: Vec<_> = d
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Heading { anchor, .. } => Some(anchor.as_str()),
-                _ => None,
-            })
-            .collect();
+        let doc = parse("# A\n\n# A\n\n# A\n");
+        let mut anchors: Vec<String> = Vec::new();
+        for block in &doc.blocks {
+            if let Block::Heading { anchor, .. } = block {
+                anchors.push(anchor.clone());
+            }
+        }
         assert_eq!(anchors, ["a", "a-1", "a-2"]);
     }
 
     #[test]
     fn tight_list_with_task_and_nesting() {
-        let d = parse("- [x] done\n- open\n  - nested\n");
-        let Block::List { start: None, items } = &d.blocks[0] else {
-            panic!("{:?}", d.blocks)
-        };
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].task, Some(true));
-        assert!(matches!(items[1].blocks[0], Block::Paragraph(_)));
-        assert!(matches!(items[1].blocks[1], Block::List { .. }));
+        let doc = parse("- [x] done\n- open\n  - nested\n");
+        match &doc.blocks[0] {
+            Block::List { start: None, items } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].task, Some(true));
+                assert!(matches!(items[1].blocks[0], Block::Paragraph(_)));
+                assert!(matches!(items[1].blocks[1], Block::List { .. }));
+            }
+            other => panic!("expected a bullet list, got {other:?}"),
+        }
     }
 
     #[test]
     fn table_and_image_and_code() {
-        let d =
-            parse("| a | b |\n|---|--:|\n| 1 | 2 |\n\n![logo](x.png)\n\n```rust\nfn x(){}\n```\n");
-        let Block::Table(t) = &d.blocks[0] else {
-            panic!()
-        };
-        assert_eq!(t.header.len(), 2);
-        assert_eq!(t.rows.len(), 1);
-        assert_eq!(t.aligns[1], Align::Right);
-        assert_eq!(
-            d.blocks[1],
-            Block::Image {
-                url: "x.png".into(),
-                alt: "logo".into()
+        let doc = parse("| a | b |\n|---|--:|\n| 1 | 2 |\n\n![logo](x.png)\n\n```rust\nfn x(){}\n```\n");
+        match &doc.blocks[0] {
+            Block::Table(table) => {
+                assert_eq!(table.header.len(), 2);
+                assert_eq!(table.rows.len(), 1);
+                assert_eq!(table.aligns[1], Align::Right);
             }
-        );
-        assert_eq!(
-            d.blocks[2],
-            Block::Code {
-                lang: "rust".into(),
-                text: "fn x(){}".into()
-            }
-        );
+            other => panic!("expected a table, got {other:?}"),
+        }
+        assert_eq!(doc.blocks[1], Block::Image { url: "x.png".into(), alt: "logo".into() });
+        assert_eq!(doc.blocks[2], Block::Code { lang: "rust".into(), text: "fn x(){}".into() });
     }
 
     #[test]
     fn front_matter_is_skipped() {
-        let d = parse("---\ntitle: x\n---\n\n# Hi\n");
-        assert!(matches!(d.blocks[0], Block::Heading { .. }));
-        assert_eq!(d.blocks.len(), 1);
+        let doc = parse("---\ntitle: x\n---\n\n# Hi\n");
+        assert!(matches!(doc.blocks[0], Block::Heading { .. }));
+        assert_eq!(doc.blocks.len(), 1);
     }
 }

@@ -25,11 +25,13 @@ Each phase ends with validation: `cargo build`, `cargo clippy`, `cargo test`, th
 - [x] Tables (column sizing, wrapping, box drawing)
 - [x] Unit tests for layout/wrapping
 
-## Phase 3 — ToC sidebar
-- [ ] Build heading tree + anchors/slugs
-- [ ] Sidebar render, current section highlight
-- [ ] Click → jump; Tab focus + keyboard nav
-- [ ] Toggle (t) / move left↔right (T); auto-hide when no headings
+## Phase 3 — ToC sidebar  (DONE — user tested OK 2026-12-08, committed)
+- [x] Build heading tree + anchors/slugs
+- [x] Sidebar render, current section highlight
+- [x] Click → jump; Tab focus + keyboard nav
+- [x] Toggle (t) / move left↔right (T); auto-hide when no headings
+
+## Readability rewrite — DONE 2026-12-08 (see READABILITY.md)
 
 ## Phase 4 — Paging & navigation
 - [ ] Page view: Space/PgDn/b/PgUp snapping, page counter

@@ -1,0 +1,4 @@
+# Formatting rules for `cargo fmt`. Wider lines and fewer forced line breaks keep
+# short struct literals and calls on one line, which reads more easily.
+max_width = 120
+use_small_heuristics = "Max"
