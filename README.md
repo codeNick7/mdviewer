@@ -1,5 +1,11 @@
 # mdviewer
 
+[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/rust-2024_edition-orange?logo=rust)](https://www.rust-lang.org)
+[![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple)](#install)
+[![Terminal: iTerm2](https://img.shields.io/badge/terminal-iTerm2-black?logo=iterm2)](https://iterm2.com)
+
 A full-screen Markdown viewer for the terminal, made for **iTerm2 on macOS**.
 
 - Formatted text: headings, lists, tasks, quotes and GitHub alerts, tables, footnotes
