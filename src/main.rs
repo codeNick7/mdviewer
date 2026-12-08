@@ -1,8 +1,11 @@
 //! mdviewer — a full-screen Markdown viewer for iTerm2 on macOS.
 
 mod app;
-mod util;
+mod doc;
+mod render;
+mod theme;
 mod ui;
+mod util;
 
 use std::path::PathBuf;
 

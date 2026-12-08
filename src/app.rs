@@ -9,6 +9,9 @@ use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
+use crate::doc::{self, Document};
+use crate::render::{self, Rendered};
+use crate::theme::Theme;
 use crate::{ui, util};
 
 const WHEEL_LINES: usize = 3;
@@ -18,7 +21,11 @@ pub struct App {
     pub path: PathBuf,
     pub display_path: String,
     pub size_text: String,
-    pub lines: Vec<String>,
+    pub doc: Document,
+    pub theme: Theme,
+    /// Layout for `rendered_width`; rebuilt when the content width changes.
+    pub rendered: Rendered,
+    pub rendered_width: usize,
     /// Index of the first visible line.
     pub scroll: usize,
     /// Content rows available, updated on every draw.
@@ -31,12 +38,15 @@ impl App {
     pub fn open(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let text = String::from_utf8_lossy(&bytes);
-        let lines = text.lines().map(|l| l.replace('\t', "    ")).collect();
+        let doc = doc::parse(&text);
         Ok(Self {
             path: path.to_path_buf(),
             display_path: util::display_path(path),
             size_text: util::format_size(bytes.len() as u64),
-            lines,
+            doc,
+            theme: Theme::dark(),
+            rendered: Rendered::default(),
+            rendered_width: 0,
             scroll: 0,
             view_height: 1,
             copyright: format!("© {} {}", util::current_year(), crate::COPYRIGHT_HOLDER),
@@ -59,8 +69,16 @@ impl App {
 
     // ---- paging helpers -------------------------------------------------
 
+    /// Re-layout the document if the content width changed.
+    pub fn ensure_layout(&mut self, width: usize) {
+        if width != self.rendered_width {
+            self.rendered = render::layout(&self.doc, width, &self.theme);
+            self.rendered_width = width;
+        }
+    }
+
     pub fn total_lines(&self) -> usize {
-        self.lines.len()
+        self.rendered.lines.len()
     }
 
     fn max_scroll(&self) -> usize {
@@ -83,7 +101,10 @@ impl App {
     }
 
     fn scroll_by(&mut self, delta: isize) {
-        self.scroll = self.scroll.saturating_add_signed(delta).min(self.max_scroll());
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(self.max_scroll());
     }
 
     fn page_down(&mut self) {

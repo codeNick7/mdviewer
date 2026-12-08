@@ -15,14 +15,15 @@ Each phase ends with validation: `cargo build`, `cargo clippy`, `cargo test`, th
 - [x] Plain text scrolling (arrows, wheel) + basic paging keys
 - [x] Status bar (path, size KB/MB, line x/y, page x/y, version, copyright)
 
-## Phase 2 — Markdown rendering (own renderer)
-- [ ] Document model + parser (pulldown-cmark events → blocks)
-- [ ] Inline styles: bold, italic, strike, inline code, links
-- [ ] Headings (styled per level), paragraphs, word wrap (unicode width)
-- [ ] Lists (nested, ordered, task lists), block quotes, horizontal rules
-- [ ] Code blocks (boxed) — highlighting comes in Phase 8
-- [ ] Tables (column sizing, wrapping, box drawing)
-- [ ] Unit tests for layout/wrapping
+## Phase 2 — Markdown rendering (own renderer)  (DONE — user tested OK 2026-12-08, committed; inline code recoloured pink)
+- [x] Extras: GitHub alerts, footnotes, front matter skipped, HTML blocks (dim), image placeholders, CJK/emoji widths
+- [x] Document model + parser (pulldown-cmark events → blocks)
+- [x] Inline styles: bold, italic, strike, inline code, links
+- [x] Headings (styled per level), paragraphs, word wrap (unicode width)
+- [x] Lists (nested, ordered, task lists), block quotes, horizontal rules
+- [x] Code blocks (boxed) — highlighting comes in Phase 8
+- [x] Tables (column sizing, wrapping, box drawing)
+- [x] Unit tests for layout/wrapping
 
 ## Phase 3 — ToC sidebar
 - [ ] Build heading tree + anchors/slugs
