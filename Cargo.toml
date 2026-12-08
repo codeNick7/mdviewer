@@ -2,9 +2,14 @@
 name = "mdviewer"
 version = "0.1.0"
 edition = "2024"
+description = "Full-screen Markdown viewer for iTerm2 on macOS"
+license = "MIT"
+repository = "https://github.com/codeNick7/mdviewer"
 
 [dependencies]
 anyhow = "1.0.105"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 pulldown-cmark = "0.13.6"
 ratatui = "0.30.2"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 unicode-width = "0.2.3"

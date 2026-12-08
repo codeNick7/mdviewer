@@ -153,6 +153,29 @@ pub fn plain_text(inlines: &[Inline]) -> String {
     text
 }
 
+/// The URL of every image block in the document (also inside lists and quotes).
+pub fn image_urls(doc: &Document) -> Vec<String> {
+    let mut urls = Vec::new();
+    collect_image_urls(&doc.blocks, &mut urls);
+    urls
+}
+
+fn collect_image_urls(blocks: &[Block], urls: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            Block::Image { url, .. } => urls.push(url.clone()),
+            Block::Quote { blocks, .. } => collect_image_urls(blocks, urls),
+            Block::Footnote { blocks, .. } => collect_image_urls(blocks, urls),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_image_urls(&item.blocks, urls);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// GitHub-style heading anchor: "What's New?" → "whats-new".
 /// Lowercase, spaces become '-', punctuation is dropped.
 pub fn slugify(title: &str) -> String {

@@ -50,6 +50,10 @@ Footnote reference here[^1].
 
 ![mdviewer logo](./images/logo.png)
 
+A remote image stays a placeholder:
+
+![remote](https://example.com/picture.png)
+
 ## Html
 
 <details>

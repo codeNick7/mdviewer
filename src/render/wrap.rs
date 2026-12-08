@@ -243,6 +243,37 @@ pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     chunks
 }
 
+/// Like `hard_wrap`, for coloured pieces of a code line: cut into chunks no
+/// wider than `width`, keeping each character's colour. Always at least one chunk.
+pub fn hard_wrap_pieces(pieces: &[(String, Style)], width: usize) -> Vec<Vec<(String, Style)>> {
+    let width = width.max(1);
+    let mut chunks: Vec<Vec<(String, Style)>> = Vec::new();
+    let mut current: Vec<(String, Style)> = Vec::new();
+    let mut current_width = 0;
+    for (text, style) in pieces {
+        for ch in text.chars() {
+            let char_width = ch.width().unwrap_or(0);
+            if current_width + char_width > width && current_width > 0 {
+                chunks.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            // Same style as the last piece in this chunk? Extend it.
+            let same_style = match current.last() {
+                Some((_, last_style)) => last_style == style,
+                None => false,
+            };
+            if same_style {
+                current.last_mut().unwrap().0.push(ch); // safe: `same_style` means there is a last piece
+            } else {
+                current.push((ch.to_string(), *style));
+            }
+            current_width += char_width;
+        }
+    }
+    chunks.push(current);
+    chunks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +314,18 @@ mod tests {
         let theme = Theme::dark();
         let lines = wrap(&[text("abcdefghij")], 4, Style::new(), &theme);
         assert_eq!(plain(&lines), ["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn hard_wrap_keeps_piece_colours() {
+        let red = Style::new().fg(ratatui::style::Color::Red);
+        let blue = Style::new().fg(ratatui::style::Color::Blue);
+        let pieces = vec![("abc".to_string(), red), ("defg".to_string(), blue)];
+        let chunks = hard_wrap_pieces(&pieces, 5);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], vec![("abc".to_string(), red), ("de".to_string(), blue)]);
+        assert_eq!(chunks[1], vec![("fg".to_string(), blue)]);
+        assert_eq!(hard_wrap_pieces(&[], 5), vec![Vec::new()]);
     }
 
     #[test]

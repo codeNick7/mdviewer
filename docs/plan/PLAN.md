@@ -178,3 +178,35 @@ Editing mode (in-app), maybe split edit/preview.
 - Font size change implementation: iTerm2 has no escape code to set the size directly.
   Plan: rewrite our iTerm2 Dynamic Profile JSON with the new size (iTerm2 watches that
   folder and reloads), then re-apply `SetProfile`. Needs verification in Phase 10.
+
+## 12. Implementation notes for Phases 5–11 (2026-12-08)
+
+User asked to build all remaining phases, then stop for review **before any commit**
+(Phase 4 included). User will provide a remote git repo afterwards.
+
+- **Search (5)**: `/` prompt in the status bar row, Enter searches, Esc cancels. Smart case
+  (all-lowercase query = case-insensitive). Matches highlighted on screen; current match
+  stands out. `n`/`N` next/previous, status bar shows "match 3/17". Esc clears highlights.
+- **Links (6)**: mouse click on a link follows it. Keyboard: `.` / `,` select next/previous
+  link on screen (shown highlighted, target in status bar), `Enter` follows.
+  - `#anchor` → jump in file. `other.md[#anchor]` → open in the viewer. `http(s)`/`mailto`
+    → macOS `open` (default browser). Other local files → `open` (default app).
+  - History: back `Backspace` / `H` / `Alt-←`, forward `L` / `Alt-→` (file + position).
+  - OSC 8 hyperlinks dropped: we capture the mouse, so iTerm2's Cmd-click can't reach them;
+    our own click handling replaces it.
+- **Images (7)**: iTerm2 inline image protocol, size from real cell pixel size
+  (`window_size`), max height ~2/3 of screen. Partially visible images are cropped. Screen is
+  cleared before redraw when visible images move (avoids ghost images). Remote URLs → placeholder.
+  Base64 encoder written by us; `image` crate decodes/crops/encodes.
+- **Themes + highlighting (8)**: `syntect` (pure-Rust regex build) for code blocks.
+  Dark + light theme; light theme paints its own background. `:` command line:
+  `:theme dark|light`, `:<number>` goes to line. Theme saved in config.
+- **Live reload + editor (9)**: no extra library — the event loop wakes every 500 ms and
+  checks the file's modified time. `e` suspends the viewer, runs `$EDITOR` (fallback `vi`),
+  then reloads.
+- **Fonts + config (10)**: config at `~/.config/mdviewer/config.toml` with our own tiny
+  `key = value` reader/writer (font, font_size, theme, sidebar). Fonts (OFL) embedded in the
+  binary; `mdviewer --install` copies missing fonts to `~/Library/Fonts` and writes the iTerm2
+  dynamic profiles (inheriting colours from the user's current profile). `F` cycles font,
+  `+`/`-` size; `--font`, `--no-font` flags. Original profile restored on quit and crash.
+- **Polish (11)**: README, release build, large-file timing check.

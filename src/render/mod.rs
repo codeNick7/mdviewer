@@ -12,7 +12,9 @@
 //!   line.rs  — RLine, a single styled screen line
 //!   wrap.rs  — word wrapping of paragraph text
 //!   table.rs — tables
+//!   highlight.rs — colours for code blocks
 
+mod highlight;
 mod line;
 mod table;
 mod wrap;
@@ -23,9 +25,14 @@ pub use line::RLine;
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use crate::doc::{Block, Document, Inline, ListItem, QuoteKind, plain_text};
+use crate::images::{CellSize, Placement, size_in_cells};
 use crate::theme::Theme;
-use wrap::{hard_wrap, wrap};
+use highlight::Piece;
+use wrap::{hard_wrap, hard_wrap_pieces, wrap};
 
 /// Narrowest width we lay out for; narrower terminals just cut off the right side.
 const MIN_WIDTH: usize = 20;
@@ -50,6 +57,26 @@ pub struct Rendered {
     pub headings: Vec<HeadingPos>,
     /// Other link targets (footnotes): (anchor, line index).
     pub anchors: Vec<(String, usize)>,
+    /// Pictures to draw over reserved blank lines (see images.rs).
+    pub images: Vec<Placement>,
+}
+
+/// A local image file and its size in pixels.
+#[derive(Debug, Clone)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What the renderer needs to make room for real pictures. Without it, images
+/// are shown as a placeholder line.
+pub struct ImageOptions<'a> {
+    /// Image URL as written in the Markdown → the file and its size.
+    pub files: &'a HashMap<String, ImageFile>,
+    pub cell: CellSize,
+    /// Tallest an image may be, in rows.
+    pub max_rows: usize,
 }
 
 impl Rendered {
@@ -84,20 +111,29 @@ impl Rendered {
         for (anchor, line) in part.anchors {
             self.anchors.push((anchor, line + offset));
         }
+        for mut image in part.images {
+            // The image moves down with the part, and right by the prefix width.
+            let prefix_width = if image.line == 0 { first_prefix.width() } else { prefix.width() };
+            image.line += offset;
+            image.column += prefix_width;
+            self.images.push(image);
+        }
     }
 }
 
 /// Lay out the whole document for a screen `width` columns wide.
-pub fn layout(doc: &Document, width: usize, theme: &Theme) -> Rendered {
-    let renderer = Renderer { theme };
+/// `images`: None shows images as placeholders (terminals without image support, tests).
+pub fn layout(doc: &Document, width: usize, theme: &Theme, images: Option<&ImageOptions>) -> Rendered {
+    let renderer = Renderer { theme, images };
     let width = width.max(MIN_WIDTH);
     renderer.blocks(&doc.blocks, width, 0, theme.text, false)
 }
 
-/// Holds what every render function needs (just the theme for now).
+/// Holds what every render function needs.
 /// `<'a>` says: a Renderer borrows a Theme and must not outlive it.
 struct Renderer<'a> {
     theme: &'a Theme,
+    images: Option<&'a ImageOptions<'a>>,
 }
 
 impl Renderer<'_> {
@@ -291,12 +327,21 @@ impl Renderer<'_> {
         top.push("╮", border, None);
         out.add_line(top);
 
+        // Colours per piece of each line (None: unknown language → one colour).
+        let coloured = highlight::highlight(&text, lang, theme.syntax_theme);
+
         // Code lines; long lines are cut into several screen lines.
         let source_lines: Vec<&str> = if text.is_empty() { vec![""] } else { text.split('\n').collect() };
-        for source_line in source_lines {
-            for chunk in hard_wrap(source_line, inner_width) {
+        for (index, source_line) in source_lines.iter().enumerate() {
+            let pieces: Vec<Piece> = match &coloured {
+                Some(lines) => lines.get(index).cloned().unwrap_or_default(),
+                None => vec![(source_line.to_string(), Style::new())],
+            };
+            for chunk in hard_wrap_pieces(&pieces, inner_width) {
                 let mut line = RLine::styled("│ ", border);
-                line.push(&chunk, theme.code_block, None);
+                for (text, style) in chunk {
+                    line.push(&text, theme.code_block.patch(style), None);
+                }
                 line.pad_to(width - 2, theme.code_block);
                 line.push(" │", border, None);
                 out.add_line(line);
@@ -306,10 +351,29 @@ impl Renderer<'_> {
         out.add_line(RLine::styled(&format!("╰{}╯", "─".repeat(width - 2)), border));
     }
 
-    /// Placeholder until images are drawn for real (Phase 7).
+    /// A picture: blank lines are reserved and the picture is drawn over them
+    /// after the frame (images.rs). Without image support, or for remote and
+    /// unreadable images, a placeholder line is shown instead.
     fn image(&self, url: &str, alt: &str, width: usize, out: &mut Rendered) {
         let theme = self.theme;
         let label = if alt.is_empty() { "image" } else { alt };
+
+        if let Some(options) = self.images {
+            if let Some(file) = options.files.get(url) {
+                let (columns, rows) = size_in_cells(file.width, file.height, options.cell, width, options.max_rows);
+                out.images.push(Placement { line: out.lines.len(), column: 0, rows, columns, path: file.path.clone() });
+                for _ in 0..rows {
+                    out.add_blank_line();
+                }
+                if !alt.is_empty() {
+                    for chunk in hard_wrap(alt, width) {
+                        out.add_line(RLine::styled(&chunk, theme.dim)); // caption
+                    }
+                }
+                return;
+            }
+        }
+
         for chunk in hard_wrap(&format!("🖼  {label}"), width) {
             out.add_line(RLine::styled(&chunk, theme.image));
         }
@@ -377,7 +441,7 @@ mod tests {
         for source in samples {
             let doc = parse(source);
             for width in MIN_WIDTH..=140 {
-                let rendered = layout(&doc, width, &theme);
+                let rendered = layout(&doc, width, &theme, None);
                 for (index, line) in rendered.lines.iter().enumerate() {
                     assert!(
                         line.width() <= width,
@@ -395,15 +459,44 @@ mod tests {
     #[ignore]
     fn dump_sample() {
         let doc = parse(include_str!("../../samples/features.md"));
-        for line in layout(&doc, 50, &Theme::dark()).lines {
+        for line in layout(&doc, 50, &Theme::dark(), None).lines {
             println!("|{}", line.plain());
         }
+    }
+
+    /// Timing on a large document (about 3 MB):
+    /// `cargo test --release timing_large_document -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn timing_large_document() {
+        let sample = include_str!("../../samples/features.md");
+        let mut big = String::new();
+        for _ in 0..1500 {
+            big.push_str(sample);
+            big.push('\n');
+        }
+        let started = std::time::Instant::now();
+        let doc = parse(&big);
+        let parsed = started.elapsed();
+        let rendered = layout(&doc, 100, &Theme::dark(), None);
+        let laid_out = started.elapsed() - parsed;
+        let found = crate::search::find_all(&rendered.lines, "description");
+        let searched = started.elapsed() - parsed - laid_out;
+        println!(
+            "{:.1} MB, {} lines: parse {:?}, layout {:?}, search {:?} ({} matches)",
+            big.len() as f64 / 1_048_576.0,
+            rendered.lines.len(),
+            parsed,
+            laid_out,
+            searched,
+            found.len()
+        );
     }
 
     #[test]
     fn headings_record_line_positions() {
         let doc = parse("# One\n\ntext\n\n## Two\n\n- item\n");
-        let rendered = layout(&doc, 40, &Theme::dark());
+        let rendered = layout(&doc, 40, &Theme::dark(), None);
         // "# One" + underline + blank + "text" + blank → "## Two" at line 5
         assert_eq!(rendered.headings.len(), 2);
         assert_eq!((rendered.headings[0].level, rendered.headings[0].line), (1, 0));
@@ -414,14 +507,14 @@ mod tests {
     #[test]
     fn list_markers_and_nesting() {
         let doc = parse("1. a\n2. b\n   - c\n");
-        let rendered = layout(&doc, 40, &Theme::dark());
+        let rendered = layout(&doc, 40, &Theme::dark(), None);
         assert_eq!(plain_lines(&rendered), ["1. a", "2. b", "   ◦ c"]);
     }
 
     #[test]
     fn code_block_box() {
         let doc = parse("```rs\nlet x = 1;\n```\n");
-        let rendered = layout(&doc, 24, &Theme::dark());
+        let rendered = layout(&doc, 24, &Theme::dark(), None);
         let text = plain_lines(&rendered);
         assert_eq!(text[0], "╭─ rs ─────────────────╮");
         assert_eq!(text[1], "│ let x = 1;           │");
@@ -429,9 +522,24 @@ mod tests {
     }
 
     #[test]
+    fn images_reserve_rows_and_shift_with_indent() {
+        let doc = parse("text\n\n- ![pic](a.png)\n");
+        let mut files = HashMap::new();
+        files.insert("a.png".to_string(), ImageFile { path: PathBuf::from("/x/a.png"), width: 80, height: 40 });
+        let options = ImageOptions { files: &files, cell: CellSize { width: 8, height: 16 }, max_rows: 20 };
+        let rendered = layout(&doc, 40, &Theme::dark(), Some(&options));
+        // 80 px = 10 columns; 80×40 px at 8×16 cells → 40/16 = 2.5 → 3 rows.
+        assert_eq!(rendered.images.len(), 1);
+        let image = &rendered.images[0];
+        assert_eq!((image.line, image.column, image.columns, image.rows), (2, 2, 10, 3));
+        // 3 reserved rows + 1 caption row after "text" and a blank line.
+        assert_eq!(rendered.lines.len(), 2 + 3 + 1);
+    }
+
+    #[test]
     fn table_grid() {
         let doc = parse("| a | bb |\n|---|---:|\n| 1 | 2 |\n");
-        let rendered = layout(&doc, 40, &Theme::dark());
+        let rendered = layout(&doc, 40, &Theme::dark(), None);
         assert_eq!(plain_lines(&rendered), ["┌───┬────┐", "│ a │ bb │", "├───┼────┤", "│ 1 │  2 │", "└───┴────┘"]);
     }
 }
